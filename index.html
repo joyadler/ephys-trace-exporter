@@ -1,0 +1,2413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ephys Trace Exporter</title>
+<meta name="claude:search" content="A viewer and exporter for electrophysiology recordings. Open LabChart binary (.adibin) or AxoGraph X (.axgx) files, scroll and zoom through the traces, baseline-subtract them, type sweep ranges such as 1-10 to average or show sweeps, step through sweeps with the keyboard, compare baseline and drug sweep averages (peak, percent of baseline, paired-pulse ratio, peak of every sweep), measure EPSC decay (weighted tau from a biexponential fit, charge-to-peak ratio, time to 50% decay), and save the window as an editable SVG for Affinity Designer or Illustrator, or as CSV. A second Analysis page groups values from many recordings by experiment and graphs them as bars, points or paired lines with mean and error bars. Looks like chart-recorder paper with a millimetre grid; files are read in the browser and never uploaded.">
+<script type="application/json" id="claude-artifacts-manifest">{"permissions": []}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a precise bench instrument — quiet chrome, the trace is the subject.
+   IDEA: a chart recorder: traces drawn in ink on gridded recorder paper.
+   PICTURE: the live trace view itself, top of the page, WYSIWYG with the export.
+   COLOUR and TYPE: ink #191919, recorder-paper #fffdf8 with a red mm grid, red #c8412b for selection; IBM Plex Sans + Plex Mono for readouts.
+   LAYOUT: ink header band; controls in a left column; plot then export settings on the right; stacks under 900px. */
+:root{color-scheme:light dark;--bg:light-dark(#f3f0e9,#121417);--card:light-dark(#fff,#1a1d22);--ink:light-dark(#191919,#ececea);--mute:light-dark(#5f5b54,#a1a5ab);--line:light-dark(#dcd5c7,#2d3138);--red:light-dark(#c8412b,#ec6a52);--field:light-dark(#fff,#111316);--paper:#fffdf8}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "IBM Plex Sans",system-ui,-apple-system,"Helvetica Neue",sans-serif;overflow-x:clip}
+button,input,select{font:inherit;color:inherit}
+input[type=number],input[type=text],select{font-size:16px;background:var(--field);border:1px solid var(--line);border-radius:6px;padding:6px 8px;height:38px;width:100%}
+button{cursor:pointer;border:1px solid var(--line);background:var(--card);border-radius:7px;padding:0 14px;min-height:40px;font-weight:500}
+button:hover{border-color:var(--mute)}button:disabled{opacity:.45;cursor:default}
+button.pri{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+:focus-visible{outline:2px solid var(--red);outline-offset:2px}
+[hidden]{display:none!important}
+.scroll{overflow-x:auto;max-width:100%}
+.num{font-family:"IBM Plex Mono",ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+h2{font-size:13px;font-weight:600;margin:0 0 8px;color:var(--mute)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.top{background:#191919;color:#fffdf8;padding:14px max(3vw,16px);display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center}
+.top h1{font-size:24px;line-height:1.1;margin:0;font-weight:600;letter-spacing:-.01em}
+.top p{margin:0;color:#c9c4b8;font-size:14px;flex:1 1 320px}
+.top .acts{display:flex;gap:8px;flex-wrap:wrap}
+.top button{background:transparent;color:#fffdf8;border-color:#4a4a4a}
+.top button.pri{background:#fffdf8;color:#191919;border-color:#fffdf8}
+.views{display:flex;gap:2px;background:#2b2b2b;border-radius:9px;padding:3px}
+.views a{color:#c9c4b8;text-decoration:none;font-weight:600;padding:8px 14px;border-radius:6px;min-height:38px;display:flex;align-items:center}
+.views a[aria-current=page]{background:#fffdf8;color:#191919}
+</style>
+<header class="top">
+  <h1>Ephys Trace Exporter</h1>
+  <nav class="views" aria-label="Pages"><a href="#" id="navTr">Traces</a><a href="#analysis" id="navAn">Analysis</a></nav>
+  <p>LabChart <span class="num">.adibin</span> and AxoGraph <span class="num">.axgx</span> → editable SVG for Affinity Designer. Files are read on this computer and never uploaded.</p>
+  <div class="acts">
+    <button id="installBtn" hidden>Install as Mac app</button>
+    <button class="pri" id="openBtn">Open files…</button>
+    <input type="file" id="fileIn" multiple accept=".adibin,.axgx,.axgd,.adicht" hidden>
+  </div>
+</header>
+
+<style>
+.app{display:grid;grid-template-columns:300px minmax(0,1fr);grid-template-areas:"side work";gap:16px;padding:16px max(3vw,16px) 40px;max-width:1600px;margin:0 auto}
+.side{grid-area:side;display:flex;flex-direction:column;gap:14px}.work{grid-area:work;display:flex;flex-direction:column;gap:10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+@media (max-width:900px){.app{grid-template-columns:minmax(0,1fr);grid-template-areas:"work" "side"}}
+.files ul{list-style:none;margin:0 0 10px;padding:0;display:flex;flex-direction:column;gap:4px}
+.files li{display:flex;align-items:stretch;border-radius:7px;border:1px solid transparent}
+.files li.on{border-color:var(--ink);background:light-dark(#faf7f0,#22262c)}
+.files li button.pick{flex:1;text-align:left;border:0;background:none;padding:7px 9px;min-height:44px;display:block}
+.files li .nm{display:block;font-weight:500;overflow-wrap:anywhere;line-height:1.3}
+.files li .mt{display:block;font-size:13px;color:var(--mute);line-height:1.35}
+.files li .err{color:var(--red)}
+.files li button.x{border:0;background:none;color:var(--mute);min-height:44px;width:40px;padding:0;font-size:18px}
+.drop{display:block;border:1.5px dashed var(--line);border-radius:8px;padding:12px;text-align:center;color:var(--mute);font-size:14px;cursor:pointer}
+.drop:hover{border-color:var(--mute)}
+.sample{font-size:13px;color:var(--mute);margin:0 0 8px}
+</style>
+<style>
+.pnl{border-top:1px solid var(--line);padding:10px 0}.pnl:first-of-type{border-top:0;padding-top:0}
+.sub{font-size:13px;color:var(--mute);margin:10px 0 4px}
+.avr{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center}
+.avr input[type=text]{height:38px}
+.fb{font-size:13px;color:var(--mute);min-height:19px;margin:2px 0 4px;line-height:1.4}.fb.bad{color:var(--red)}
+.nm2{font-size:13px;font-weight:600;margin:6px 0 2px}
+.x2{border:0;background:none;color:var(--mute);min-height:38px;width:34px;padding:0;font-size:18px}
+details.cols{margin-top:4px}details.cols summary{cursor:pointer;font-size:13px;color:var(--mute);line-height:32px}
+.cl{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:2px 10px;margin:2px 0 6px}
+.cl label{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:14px;min-height:34px}
+.row{display:flex;align-items:center;gap:8px;min-height:36px}
+.row label{display:flex;align-items:center;gap:8px;cursor:pointer;flex:1}
+.row input[type=checkbox]{width:18px;height:18px;accent-color:var(--ink);margin:0;flex:none}
+.u{color:var(--mute);font-size:13px}
+input[type=color]{width:34px;height:28px;padding:0;border:1px solid var(--line);border-radius:5px;background:none;flex:none;cursor:pointer}
+.trs{list-style:none;margin:2px 0 4px 26px;padding:0}
+.yr{display:grid;grid-template-columns:auto minmax(0,1fr) auto minmax(0,1fr);gap:6px;align-items:center;font-size:13px;color:var(--mute);margin-top:4px}
+.yr input{height:34px;font-size:15px}
+.bl .yr{grid-template-columns:auto minmax(0,1fr) auto minmax(0,1fr)}
+.lnk{border:0;background:none;padding:0;min-height:32px;color:var(--mute);text-decoration:underline;font-size:13px}
+</style>
+<main class="app">
+  <aside class="side">
+    <section class="card bl">
+      <h2>Baseline</h2>
+      <div class="row"><label><input type="checkbox" id="blOn"> Subtract the mean of a baseline window</label></div>
+      <div class="yr"><span>from</span><input type="number" id="blA" step="any" class="num" aria-label="Baseline start (s)"><span>to</span><input type="number" id="blB" step="any" class="num" aria-label="Baseline end (s)"></div>
+      <div class="row" style="justify-content:space-between"><span class="u">seconds, file time</span><button class="lnk" id="blView">Use start of view</button></div>
+    </section>
+    <section class="card files">
+      <h2>Files</h2>
+      <p class="sample" id="sampleNote">Sample data — open a file to replace it.</p>
+      <ul id="fileList"></ul>
+      <label class="drop" for="fileIn">Drop <span class="num">.adibin</span> / <span class="num">.axgx</span> files here or anywhere on the page</label>
+    </section>
+
+    <section class="card"><h2>Channels and sweeps</h2><div id="panelCtl"></div></section>
+  </aside>
+
+<style>
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.bar .win{display:flex;align-items:center;gap:6px}.bar .win input{width:9.5em;height:40px}
+.bar .grp{display:flex;gap:4px}.bar .grp button{min-width:44px;padding:0 10px}
+.title{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px}
+.title h2{font-size:20px;color:var(--ink);margin:0;font-weight:600;overflow-wrap:anywhere}
+.title span{color:var(--mute);font-size:14px}
+.fig{position:relative;height:460px;border-radius:10px;overflow:hidden;border:1px solid var(--line);background:var(--paper);touch-action:none;cursor:crosshair}
+.fig canvas{position:absolute;inset:0;width:100%;height:100%}
+.readout{font-size:13px;color:var(--mute);min-height:20px;overflow-wrap:anywhere}
+.hint{font-size:13px;color:var(--mute);margin:0}
+</style>
+  <section class="work">
+    <div class="title"><h2 id="recName">—</h2><span id="recMeta"></span></div>
+    <div class="bar">
+      <div class="win"><span class="u">from</span><input type="number" id="vA" step="any" class="num" aria-label="View start (s)"><span class="u">to</span><input type="number" id="vB" step="any" class="num" aria-label="View end (s)"><span class="u">s</span></div>
+      <div class="grp"><button id="bL" aria-label="Pan left">←</button><button id="bR" aria-label="Pan right">→</button><button id="bIn" aria-label="Zoom in">+</button><button id="bOut" aria-label="Zoom out">−</button><button id="bFit">Fit</button></div>
+    </div>
+    <div class="fig" id="fig" tabindex="0" aria-label="Trace plot. Drag to zoom, scroll to zoom, double-click to fit."><canvas id="cv"></canvas></div>
+    <div class="readout num" id="readout">&nbsp;</div>
+
+<style>
+.meas .mrow{display:flex;flex-wrap:wrap;gap:10px 12px;align-items:flex-end}
+.meas label.f{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute)}
+.meas label.f input{width:8.5em}.meas label.f select{width:auto;min-width:8em}
+.meas .opts{display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:8px}
+.meas .opts label{display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer}
+.meas .opts input{width:18px;height:18px;accent-color:var(--ink);margin:0}
+.meas .btns{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 4px}.meas .btns button{min-width:128px;font-size:16px}
+.mnote{font-size:13px;color:var(--mute);margin:6px 0 0;line-height:1.5}.mnote.stale{color:var(--red)}
+.mwarn{font-size:13px;color:var(--red);margin:6px 0 0;padding-left:18px}.mwarn:empty{display:none}
+.rt{border-collapse:collapse;font-size:14px;margin-top:8px;min-width:100%}
+.rt th{font-weight:500;color:var(--mute);font-size:12.5px;text-align:right;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+.rt td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.rt th:first-child,.rt td:first-child{text-align:left;padding-left:0}
+.rt td.k{font-weight:600}.rt td.err{color:var(--red);text-align:left;white-space:normal}
+.rt.stale{opacity:.45}
+.sw{display:inline-block;width:16px;height:3px;border-radius:2px;vertical-align:middle;margin-right:8px}
+</style>
+<style>
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:9px;padding:3px;gap:3px;background:var(--bg);margin-bottom:12px;flex-wrap:wrap}
+.seg button{border:0;background:none;min-height:38px;border-radius:6px;padding:0 16px;font-weight:600;color:var(--mute)}
+.seg button[aria-selected=true]{background:var(--ink);color:var(--bg)}
+.conds{display:grid;grid-template-columns:5.5em minmax(0,1.3fr) minmax(0,1fr) auto;gap:4px 8px;align-items:center;margin:4px 0 10px}
+.conds .hd{font-size:12.5px;color:var(--mute)}
+.conds .tag{font-weight:600}
+.conds .fb{grid-column:3 / 5;margin:-2px 0 4px}
+@media (max-width:600px){.conds{grid-template-columns:4.5em minmax(0,1fr) auto}.conds .sw-in{grid-column:2 / 4}.conds .fb{grid-column:2 / 4}.conds .hd.h3,.conds .hd.h4{display:none}}
+.tcfig{position:relative;height:230px;margin-top:6px}.tcfig svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.tc figcaption{font-size:13px;color:var(--mute);margin-top:12px}
+.tc{margin:0}
+.send{border:1px solid var(--line);border-radius:9px;padding:12px;margin-top:10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px 12px;align-items:end;background:var(--bg)}
+.send label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute)}
+.send .acts2{display:flex;gap:8px;flex-wrap:wrap}.send p{grid-column:1/-1;margin:0;font-size:13px;color:var(--mute)}
+</style>
+    <section class="card meas" id="measCard">
+      <div class="seg" role="tablist" aria-label="Analysis mode">
+        <button type="button" role="tab" id="tabCur" aria-controls="paneCur">Current analysis</button>
+        <button type="button" role="tab" id="tabDec" aria-controls="paneDec">Decay measurements</button>
+      </div>
+      <div class="mrow">
+        <label class="f" id="mChWrap">Channel<select id="mCh"></select></label>
+        <label class="f">Peak direction<select id="mPol"><option value="auto">Auto</option><option value="neg">Inward (−)</option><option value="pos">Outward (+)</option></select></label>
+      </div>
+      <div class="opts"><label><input type="checkbox" id="mMarks"> Show measurement marks on the plot</label></div>
+
+      <div id="paneCur" role="tabpanel" aria-labelledby="tabCur">
+        <div class="conds" id="conds">
+          <span class="hd">Condition</span><span class="hd">Label</span><span class="hd h3">Sweeps</span><span class="hd h4"></span>
+        </div>
+        <div class="mrow">
+          <label class="f">Pulse 1 peak from (s)<input type="number" id="cA1" step="any" class="num"></label>
+          <label class="f">to (s)<input type="number" id="cB1" step="any" class="num"></label>
+          <button class="lnk" id="cView" type="button" style="align-self:center;margin-top:18px">Use current view</button>
+          <label class="f">Pulse 2 from (s), optional for PPR<input type="number" id="cA2" step="any" class="num"></label>
+          <label class="f">to (s)<input type="number" id="cB2" step="any" class="num"></label>
+        </div>
+        <div class="btns"><button class="pri" id="cRun" type="button">Analyze currents</button></div>
+        <p class="mnote" id="cNote"></p>
+        <div class="scroll"><table class="rt" id="cTable"></table></div>
+        <ul class="mwarn" id="cWarn"></ul>
+        <figure class="tc" id="tcWrap" hidden><figcaption id="tcCap">Pulse 1 peak of every sweep</figcaption><div class="tcfig"><svg id="tc" role="img" aria-label="Peak amplitude of each sweep against sweep number"></svg></div></figure>
+        <div class="go"><button id="cCopy" type="button" disabled>Copy table</button><button id="cSave" type="button" disabled>Save CSV</button><button id="cSendBtn" type="button" disabled>Add to Analysis page</button><span class="u" id="cStatus" role="status"></span></div>
+        <div class="send" id="cSend" hidden></div>
+      </div>
+
+      <div id="paneDec" role="tabpanel" aria-labelledby="tabDec">
+      <div class="mrow">
+        <label class="f">Measure from (s)<input type="number" id="mA" step="any" class="num"></label>
+        <label class="f">to (s)<input type="number" id="mB" step="any" class="num"></label>
+        <button class="lnk" id="mView" type="button" style="align-self:center;margin-top:18px">Use current view</button>
+        <label class="f">Charge window (ms after peak)<input type="number" id="mQ" min="0.1" step="any" class="num"></label>
+      </div>
+      <div class="opts">
+        <label><input type="checkbox" id="mAvgOnly"> Averages only, when averages are set</label>
+      </div>
+      <div class="btns">
+        <button class="pri" id="mTw" type="button">Weighted τ</button>
+        <button class="pri" id="mQr" type="button">Q / peak</button>
+        <button class="pri" id="mT50" type="button">t₅₀</button>
+      </div>
+      <p class="mnote" id="mNote"></p>
+      <div class="scroll"><table class="rt" id="mTable"></table></div>
+      <ul class="mwarn" id="mWarn"></ul>
+      <div class="go"><button id="mCopy" type="button" disabled>Copy table</button><button id="mSave" type="button" disabled>Save CSV</button><button id="mSendBtn" type="button" disabled>Add to Analysis page</button><span class="u" id="mStatus" role="status"></span></div>
+      <div class="send" id="mSend" hidden></div>
+      </div>
+    </section>
+
+<style>
+.exp h2{margin-bottom:10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px 12px}
+.grid label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute)}
+.checks{display:flex;flex-wrap:wrap;gap:4px 18px;margin:10px 0 4px}
+.checks label{display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer}
+.checks input{width:18px;height:18px;accent-color:var(--ink);margin:0}
+.go{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+#status{font-size:14px;color:var(--mute);flex:1 1 260px}
+#status.bad{color:var(--red)}
+</style>
+    <section class="card exp">
+      <h2>Export the current window</h2>
+      <div class="grid">
+        <label>Width (mm)<input type="number" id="oW" min="20" max="1000" step="1" class="num"></label>
+        <label>Height per channel (mm)<input type="number" id="oH" min="5" max="500" step="1" class="num"></label>
+        <label>Scale bar (ms)<input type="number" id="oBarMs" min="0.01" step="any" class="num"></label>
+        <label>Scale bar (pA)<input type="number" id="oBarPA" min="0.01" step="any" class="num"></label>
+        <label>Style<select id="oStyle"><option value="bars">Scale bar only</option><option value="axes">Scale bar and axes</option></select></label>
+        <label>Trace line (pt)<input type="number" id="oLw" min="0.1" max="5" step="0.05" class="num"></label>
+        <label>Text size (pt)<input type="number" id="oFs" min="4" max="24" step="0.5" class="num"></label>
+        <label>Detail<select id="oDetail"><option value="standard">Standard</option><option value="high">High</option><option value="full">Every sample</option></select></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" id="oTz"> Time axis starts at 0</label>
+        <label><input type="checkbox" id="oMono"> All traces black</label>
+        <label><input type="checkbox" id="oLeg"> Legend for overlaid sweeps</label>
+      </div>
+      <div class="go">
+        <button class="pri" id="saveSvg" disabled>Save SVG</button>
+        <button id="saveCsv" disabled>Save CSV</button>
+        <button id="copySvg">Copy SVG</button>
+        <span id="status" role="status"></span>
+      </div>
+      <p class="hint" id="sbNote"></p>
+      <p class="hint" id="note" hidden></p>
+    </section>
+  </section>
+</main>
+
+
+<style>
+.an{display:grid;grid-template-columns:280px minmax(0,1fr);gap:16px;padding:16px max(3vw,16px) 40px;max-width:1600px;margin:0 auto}
+@media (max-width:900px){.an{grid-template-columns:minmax(0,1fr)}}
+.anside{align-self:start;display:flex;flex-direction:column;gap:10px}
+.anlist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+.anlist button{width:100%;text-align:left;border:1px solid transparent;background:none;padding:8px 10px;min-height:48px;border-radius:7px;display:block}
+.anlist button.on{border-color:var(--ink);background:light-dark(#faf7f0,#22262c)}
+.anlist .nm{display:block;font-weight:600;overflow-wrap:anywhere;line-height:1.3}.anlist .mt{display:block;font-size:13px;color:var(--mute)}
+.anmain{display:flex;flex-direction:column;gap:16px}
+.exphead{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,8em) auto;gap:10px;align-items:end}
+.exphead label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute)}
+.exphead input.big{font-size:22px;font-weight:600;height:46px}
+@media (max-width:700px){.exphead{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.exphead label:first-child{grid-column:1/-1}}
+.anbody{display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,440px);gap:16px;align-items:start}
+@media (max-width:1250px){.anbody{grid-template-columns:minmax(0,1fr)}}
+.dg{border-collapse:collapse;font-size:15px}
+.dg th,.dg td{padding:3px 4px;border-bottom:1px solid var(--line);vertical-align:middle}
+.dg th{font-weight:500;color:var(--mute);font-size:12.5px;text-align:left}
+.dg input[type=text]{height:36px;font-size:15px;min-width:7.5em}
+.dg td.v input{text-align:right;font-variant-numeric:tabular-nums;width:7.5em;min-width:0}
+.dg input.bad{border-color:var(--red);color:var(--red)}
+.dg .gh{display:flex;align-items:center;gap:4px}.dg .gh input[type=text]{min-width:8em}
+.x3{border:0;background:none;color:var(--mute);min-height:36px;min-width:30px;padding:0 4px;font-size:17px}
+.x3.armed,.danger.armed{color:#fff;background:var(--red);border-color:var(--red);font-size:13px;border-radius:6px}
+.anbtns{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
+.gopts{display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:8px 10px}
+.gopts label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute)}.gopts label:first-child{grid-column:span 2}
+.gopts label.ck{flex-direction:row;align-items:center;gap:8px;color:var(--ink);font-size:14px;align-self:end;min-height:38px}
+.gopts label.ck input{width:18px;height:18px;accent-color:var(--ink);margin:0}
+.gprev{background:#fffdf8;border:1px solid var(--line);border-radius:10px;margin-top:12px;padding:12px;display:flex;justify-content:center}
+.gprev svg{width:100%;max-width:400px;height:auto}
+.anempty{padding:clamp(20px,4vw,40px)}.anempty h2{font-size:22px;color:var(--ink);margin:0 0 8px}.anempty p{max-width:60ch;color:var(--mute)}
+.danger{border-color:var(--line);color:var(--red)}
+</style>
+<section id="anView" class="an" hidden aria-label="Analysis">
+  <aside class="card anside">
+    <h2>Experiments</h2>
+    <button class="pri" id="anNew" type="button">+ New experiment</button>
+    <ul class="anlist" id="anList"></ul>
+    <p class="u" id="anStore" role="status">Loading your experiments…</p>
+  </aside>
+  <div class="anmain" id="anMain"></div>
+</section>
+<style>
+#veil{position:fixed;inset:0;background:color-mix(in srgb,#191919 70%,transparent);color:#fffdf8;display:none;place-items:center;font-size:22px;font-weight:600;z-index:9;pointer-events:none}
+#veil.on{display:grid}
+</style>
+<div id="veil">Drop to open</div>
+
+<script>
+/* TraceCore: readers for LabChart binary (.adibin) and AxoGraph X (.axgx/.axgd),
+   peak-preserving decimation, and SVG/CSV export. Shared by the page and the test script. */
+(function (root) {
+  'use strict';
+
+  // ---------- readers ----------
+  function cstr(u8, off, len) {
+    let s = '';
+    for (let i = 0; i < len; i++) { const c = u8[off + i]; if (!c) break; s += String.fromCharCode(c); }
+    return s.trim();
+  }
+
+  function parseAdibin(buf, name) {
+    const dv = new DataView(buf), u8 = new Uint8Array(buf);
+    const secsPerTick = dv.getFloat64(8, true);
+    const Y = dv.getInt32(16, true), Mo = dv.getInt32(20, true), D = dv.getInt32(24, true);
+    const h = dv.getInt32(28, true), mi = dv.getInt32(32, true), sec = dv.getFloat64(36, true);
+    const nCh = dv.getInt32(52, true), nS = dv.getInt32(56, true);
+    const hasTime = dv.getInt32(60, true) !== 0, fmt = dv.getInt32(64, true);
+    const size = { 1: 8, 2: 4, 3: 2 }[fmt];
+    if (!size || nCh < 1 || nCh > 64 || nS < 1) throw new Error('Unreadable LabChart binary header.');
+    let off = 68;
+    const chans = [];
+    for (let c = 0; c < nCh; c++) {
+      chans.push({
+        title: cstr(u8, off, 32) || 'Channel ' + (c + 1), units: cstr(u8, off + 32, 32),
+        scale: dv.getFloat64(off + 64, true), offset: dv.getFloat64(off + 72, true)
+      });
+      off += 96;
+    }
+    const ncol = nCh + (hasTime ? 1 : 0), stride = ncol * size;
+    const avail = Math.floor((buf.byteLength - off) / stride);
+    const n = Math.min(nS, avail);
+    const rd = fmt === 1 ? (p) => dv.getFloat64(p, true) : fmt === 2 ? (p) => dv.getFloat32(p, true) : (p) => dv.getInt16(p, true);
+    const t0 = hasTime ? rd(off) : 0;
+    const traces = chans.map(() => new Float32Array(n));
+    // Fast path for doubles: typed-array view when aligned
+    if (fmt === 1 && off % 8 === 0) {
+      const f = new Float64Array(buf, off, n * ncol), c0 = hasTime ? 1 : 0;
+      for (let i = 0, p = 0; i < n; i++, p += ncol) for (let c = 0; c < nCh; c++) traces[c][i] = f[p + c0 + c];
+    } else {
+      for (let i = 0; i < n; i++) {
+        const base = off + i * stride + (hasTime ? size : 0);
+        for (let c = 0; c < nCh; c++) {
+          let v = rd(base + c * size);
+          if (fmt === 3) v = chans[c].scale * (v + chans[c].offset);
+          traces[c][i] = v;
+        }
+      }
+    }
+    const pad = (x) => String(x).padStart(2, '0');
+    return {
+      name, source: 'LabChart binary',
+      meta: [`Recorded ${Y}-${pad(Mo)}-${pad(D)} ${pad(h)}:${pad(mi)}:${pad(Math.floor(sec))}`,
+        `${fmtRate(1 / secsPerTick)} · ${nCh} channel${nCh > 1 ? 's' : ''} · ${fmtDur(n * secsPerTick)}`],
+      panels: chans.map((c, k) => ({
+        label: c.title, units: c.units,
+        traces: [{ label: c.title, t0, dt: secsPerTick, y: traces[k] }]
+      }))
+    };
+  }
+
+  function parseAxgx(buf, name) {
+    const dv = new DataView(buf);
+    const ver = dv.getInt32(4, false), ncol = dv.getInt32(8, false);
+    let off = 12;
+    const cols = [];
+    for (let c = 0; c < ncol; c++) {
+      const n = dv.getInt32(off, false), type = dv.getInt32(off + 4, false), tl = dv.getInt32(off + 8, false);
+      off += 12;
+      let title = '';
+      for (let i = 0; i < tl; i += 2) title += String.fromCharCode(dv.getUint16(off + i, false));
+      off += tl;
+      const col = { title: title.replace(/\0/g, '').trim(), type, n };
+      const arr = (bytes, get) => { const y = new Float64Array(n); for (let i = 0; i < n; i++) y[i] = get(off + i * bytes); off += bytes * n; return y; };
+      if (type === 4) col.y = arr(2, (p) => dv.getInt16(p, false));
+      else if (type === 5) col.y = arr(4, (p) => dv.getInt32(p, false));
+      else if (type === 6) col.y = arr(4, (p) => dv.getFloat32(p, false));
+      else if (type === 7) col.y = arr(8, (p) => dv.getFloat64(p, false));
+      else if (type === 9) { col.start = dv.getFloat64(off, false); col.inc = dv.getFloat64(off + 8, false); off += 16; }
+      else if (type === 10) {
+        const s = dv.getFloat64(off, false), o = dv.getFloat64(off + 8, false); off += 16;
+        col.y = arr(2, (p) => dv.getInt16(p, false) * s + o);
+      } else throw new Error('Unsupported AxoGraph column type ' + type + '.');
+      cols.push(col);
+    }
+    // First column of each group is X (time); following columns are Y until the next X column.
+    const isX = (c, i) => i === 0 || c.type === 9 || /^time\b/i.test(c.title);
+    const groups = new Map();
+    let x = null, sweep = 0;
+    cols.forEach((c, i) => {
+      if (isX(c, i)) { x = c; return; }
+      let t0, dt;
+      if (x.type === 9) { t0 = x.start; dt = x.inc; } else { t0 = x.y[0]; dt = (x.y[x.n - 1] - x.y[0]) / Math.max(1, x.n - 1); }
+      const m = c.title.match(/^(.*?)\s*\(([^)]*)\)\s*$/);
+      const label = (m ? m[1] : c.title) || 'Trace', units = m ? m[2] : '';
+      const key = label + '|' + units;
+      if (!groups.has(key)) groups.set(key, { label, units, traces: [] });
+      sweep++;
+      groups.get(key).traces.push({ label: 'Sweep ' + sweep, t0, dt, raw: c.y, n: c.n });
+    });
+    const panels = [...groups.values()].map((g) => {
+      let maxAbs = 0;
+      g.traces.forEach((t) => { for (let i = 0; i < t.n; i++) { const a = Math.abs(t.raw[i]); if (a > maxAbs && isFinite(a)) maxAbs = a; } });
+      const { units, k } = siPrefix(g.units, maxAbs);
+      g.traces.forEach((t) => { const y = new Float32Array(t.n); for (let i = 0; i < t.n; i++) y[i] = t.raw[i] * k; t.y = y; delete t.raw; delete t.n; });
+      return { label: g.label, units, traces: g.traces };
+    });
+    if (!panels.length) throw new Error('No data columns found in this AxoGraph file.');
+    const t = panels[0].traces[0];
+    const nsw = panels.reduce((a, p) => a + p.traces.length, 0);
+    return {
+      name, source: 'AxoGraph X (v' + ver + ')',
+      meta: [`${nsw} trace${nsw > 1 ? 's' : ''} · ${fmtRate(1 / t.dt)} · ${fmtDur(t.y.length * t.dt)} each`],
+      panels
+    };
+  }
+
+  // AxoGraph stores SI units; show currents in pA and voltages in mV when that reads better.
+  function siPrefix(units, maxAbs) {
+    if (units === 'A' && maxAbs < 1e-7) return { units: 'pA', k: 1e12 };
+    if (units === 'A' && maxAbs < 1e-4) return { units: 'nA', k: 1e9 };
+    if (units === 'V' && maxAbs < 1) return { units: 'mV', k: 1e3 };
+    return { units, k: 1 };
+  }
+
+  function parseFile(name, buf) {
+    const u8 = new Uint8Array(buf, 0, Math.min(8, buf.byteLength));
+    const magic = String.fromCharCode(...u8.subarray(0, 4));
+    if (magic === 'CFWB') return parseAdibin(buf, name);
+    if (magic === 'axgx' || magic === 'axgd') return parseAxgx(buf, name);
+    if (/\.adicht$/i.test(name)) throw new Error('Native LabChart (.adicht) files can’t be read directly. In LabChart, use File › Export… › Binary (.adibin).');
+    if (magic === 'AxGr') throw new Error('This is an old-style AxoGraph file. Re-save it from AxoGraph X as an .axgx file.');
+    throw new Error('Not a LabChart binary (.adibin) or AxoGraph X (.axgx) file.');
+  }
+
+  // ---------- helpers ----------
+  function fmtRate(hz) { return hz >= 1000 ? +(hz / 1000).toPrecision(4) + ' kHz' : +hz.toPrecision(4) + ' Hz'; }
+  function fmtDur(s) {
+    if (s < 1) return +(s * 1000).toPrecision(4) + ' ms';
+    if (s < 120) return +s.toPrecision(4) + ' s';
+    const m = Math.floor(s / 60), r = Math.round(s - m * 60);
+    return m + ' min ' + String(r).padStart(2, '0') + ' s';
+  }
+  function niceStep(span, target) {
+    const raw = span / Math.max(1, target), p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
+    return (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * p;
+  }
+  function niceBar(span) { // a round number about a fifth of span
+    const raw = span / 5, p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
+    return (f < 2 ? 1 : f < 5 ? 2 : 5) * p;
+  }
+  // Scale bar: the set size (default 100 ms × 100 pA). Currents in nA or A get the same 100 pA. Other units,
+  // or a size under 1% or over 60% (time) / 90% (height) of the view, get a round value instead, flagged.
+  const CUR = { fA: 1e-15, pA: 1e-12, nA: 1e-9, 'µA': 1e-6, uA: 1e-6, mA: 1e-3, A: 1 };
+  function fmtTime(t) { return t < 1 ? `${+(t * 1000).toPrecision(3)} ms` : t < 120 ? `${+t.toPrecision(3)} s` : `${+(t / 60).toPrecision(3)} min`; }
+  function scaleBar(units, lo, hi, span, o) {
+    const range = hi - lo, k = CUR[units];
+    let t = (o.barMs > 0 ? o.barMs : 100) / 1000, tAuto = false;
+    if (t > span * 0.6 || t < span * 0.01) { t = span / 5 >= 60 ? niceBar(span / 60) * 60 : niceBar(span); tAuto = true; }
+    const pA = o.barPA > 0 ? o.barPA : 100;
+    let y = k ? (pA * 1e-12) / k : NaN, yLabel = `${+pA.toPrecision(4)} pA`, yAuto = false;
+    if (!k || y > range * 0.9 || y < range * 0.01) { y = niceBar(range); yLabel = `${fmtTick(y, y)} ${units}`.trim(); yAuto = !!k; }
+    return { t, tLabel: fmtTime(t), y, yLabel, tAuto, yAuto };
+  }
+  function decimalsFor(step) { return Math.max(0, Math.min(6, -Math.floor(Math.log10(step) + 1e-9))); }
+  function fmtTick(v, step) { const d = decimalsFor(step); const s = v.toFixed(d); return s === '-0' || /^-0\.0*$/.test(s) ? s.slice(1) : s; }
+  function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
+  function safeId(s, used) {
+    let b = String(s).replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'layer';
+    if (!/^[A-Za-z_]/.test(b)) b = 'L_' + b;
+    let id = b, k = 2;
+    while (used.has(id)) id = b + '_' + k++;
+    used.add(id);
+    return id;
+  }
+
+  // Fixed colour order: primary ink, then validated categorical slots; many sweeps go grey.
+  const INK = '#191919', SLOTS = ['#257de0', '#f47230', '#00b894'], GREY = '#9a9a9a';
+  function defaultColor(i, n) { return n > 4 ? GREY : i === 0 ? INK : SLOTS[(i - 1) % SLOTS.length]; }
+
+  // ---------- decimation ----------
+  // Exact min/max per bin, kept in time order, so peaks survive decimation.
+  function envelope(y, i0, i1, nb) {
+    const n = i1 - i0;
+    if (n <= 0) return { xs: new Float64Array(0), ys: new Float32Array(0) };
+    if (!nb || n <= nb * 2) {
+      const xs = new Float64Array(n), ys = new Float32Array(n);
+      for (let k = 0; k < n; k++) { xs[k] = i0 + k; ys[k] = y[i0 + k]; }
+      return { xs, ys };
+    }
+    const xs = new Float64Array(nb * 2), ys = new Float32Array(nb * 2);
+    let k = 0;
+    for (let b = 0; b < nb; b++) {
+      const s = i0 + Math.floor((b * n) / nb), e = i0 + Math.floor(((b + 1) * n) / nb);
+      let lo = Infinity, hi = -Infinity, il = -1, ih = -1;
+      for (let i = s; i < e; i++) { const v = y[i]; if (v < lo) { lo = v; il = i; } if (v > hi) { hi = v; ih = i; } }
+      if (il < 0) continue;
+      if (il <= ih) { xs[k] = il; ys[k++] = lo; if (ih !== il) { xs[k] = ih; ys[k++] = hi; } }
+      else { xs[k] = ih; ys[k++] = hi; xs[k] = il; ys[k++] = lo; }
+    }
+    return { xs: xs.subarray(0, k), ys: ys.subarray(0, k) };
+  }
+
+  // Screen-speed version: a block min/max pyramid for long recordings.
+  const BLK = 256;
+  function pyramid(tr) {
+    if (tr.pyr) return tr.pyr;
+    const y = tr.y, n = y.length, m = Math.ceil(n / BLK);
+    const mn = new Float32Array(m), mx = new Float32Array(m), first = new Uint8Array(m);
+    for (let b = 0; b < m; b++) {
+      let lo = Infinity, hi = -Infinity, il = 0, ih = 0;
+      const e = Math.min(n, (b + 1) * BLK);
+      for (let i = b * BLK; i < e; i++) { const v = y[i]; if (v < lo) { lo = v; il = i; } if (v > hi) { hi = v; ih = i; } }
+      mn[b] = lo; mx[b] = hi; first[b] = il <= ih ? 1 : 0;
+    }
+    return (tr.pyr = { mn, mx, first });
+  }
+  function envelopeFast(tr, y, i0, i1, nb) {
+    const n = i1 - i0;
+    if (y !== tr.y || n / nb < BLK * 2) return envelope(y, i0, i1, nb);
+    const P = pyramid(tr), xs = new Float64Array(nb * 2), ys = new Float32Array(nb * 2);
+    let k = 0;
+    for (let b = 0; b < nb; b++) {
+      const s = Math.floor((i0 + (b * n) / nb) / BLK), e = Math.max(s + 1, Math.floor((i0 + ((b + 1) * n) / nb) / BLK));
+      let lo = Infinity, hi = -Infinity, bl = -1, bh = -1;
+      for (let j = s; j < e && j < P.mn.length; j++) { if (P.mn[j] < lo) { lo = P.mn[j]; bl = j; } if (P.mx[j] > hi) { hi = P.mx[j]; bh = j; } }
+      if (bl < 0) continue;
+      const minFirst = bl < bh || (bl === bh && P.first[bl]);
+      const xl = (bl + 0.5) * BLK, xh = (bh + 0.5) * BLK;
+      if (minFirst) { xs[k] = xl; ys[k++] = lo; xs[k] = xh; ys[k++] = hi; } else { xs[k] = xh; ys[k++] = hi; xs[k] = xl; ys[k++] = lo; }
+    }
+    return { xs: xs.subarray(0, k), ys: ys.subarray(0, k) };
+  }
+
+  // ---------- derived traces ----------
+  function idxRange(tr, a, b) {
+    const n = tr.y.length;
+    const i0 = Math.max(0, Math.min(n, Math.floor((a - tr.t0) / tr.dt)));
+    const i1 = Math.max(i0, Math.min(n, Math.ceil((b - tr.t0) / tr.dt) + 1));
+    return [i0, i1];
+  }
+  function meanOver(tr, y, a, b) {
+    const [i0, i1] = idxRange(tr, a, b);
+    let s = 0, c = 0;
+    for (let i = i0; i < i1; i++) { const v = y[i]; if (isFinite(v)) { s += v; c++; } }
+    return c ? s / c : 0;
+  }
+  function averageOf(trs) {
+    const n = Math.min(...trs.map((t) => t.y.length)), y = new Float32Array(n);
+    for (const t of trs) for (let i = 0; i < n; i++) y[i] += t.y[i];
+    for (let i = 0; i < n; i++) y[i] /= trs.length;
+    return { label: 'Average', t0: trs[0].t0, dt: trs[0].dt, y };
+  }
+  function canAverage(p) {
+    const t = p.traces;
+    return t.length > 1 && t.every((x) => Math.abs(x.dt - t[0].dt) < 1e-12 && Math.abs(x.t0 - t[0].t0) < t[0].dt / 2);
+  }
+
+  // Sweep lists typed by hand: "1-10", "1-5, 8, 12-14", "all", "none". Numbers are 1-based.
+  function compressIdx(idx) {
+    const parts = [];
+    for (let k = 0; k < idx.length; k++) {
+      let j = k; while (j + 1 < idx.length && idx[j + 1] === idx[j] + 1) j++;
+      parts.push(j > k ? `${idx[k] + 1}–${idx[j] + 1}` : String(idx[k] + 1));
+      k = j;
+    }
+    return parts.join(', ');
+  }
+  function parseSweeps(expr, n) {
+    const s = String(expr || '').trim().toLowerCase();
+    if (!s || s === 'none') return { idx: [], text: '' };
+    const set = new Set(), toks = s.replace(/\bto\b/g, '-').replace(/[–—:]/g, '-').replace(/\s*-\s*/g, '-').split(/[,;\s]+/).filter(Boolean);
+    for (const tok of toks) {
+      let a, b, m;
+      if (tok === 'all' || tok === '*') { a = 1; b = n; }
+      else if ((m = tok.match(/^(\d+)$/))) a = b = +m[1];
+      else if ((m = tok.match(/^(\d+)-(\d+)$/))) { a = Math.min(+m[1], +m[2]); b = Math.max(+m[1], +m[2]); }
+      else return { idx: [], text: '', err: `“${tok}” isn’t a sweep number or range (try 1-10, 12)` };
+      if (a < 1 || b > n) return { idx: [], text: '', err: `There’s no sweep ${a < 1 ? a : b}: this file has ${n} sweeps` };
+      for (let i = a; i <= b; i++) set.add(i - 1);
+    }
+    const idx = [...set].sort((x, y) => x - y);
+    return { idx, text: compressIdx(idx) };
+  }
+  function avgColor(k) { return k === 0 ? INK : SLOTS[(k - 1) % SLOTS.length]; }
+  const BEHIND = '#b5b5b5'; // individual sweeps behind an average
+
+  // The list of things drawn in a panel, with baseline offsets applied by the caller.
+  // st.panels[p] = {include, auto, ymin, ymax, show:'all', avgs:[{expr,color}], greyWhileAvg, traces:[{color}]}
+  function drawList(rec, st, pi) {
+    const p = rec.panels[pi], ps = st.panels[pi], out = [], n = p.traces.length;
+    const avgs = n > 1 && canAverage(p) ? (ps.avgs || []).map((a) => ({ a, s: parseSweeps(a.expr, n) })).filter((x) => !x.s.err && x.s.idx.length) : [];
+    const shown = n === 1 ? [0] : parseSweeps(ps.show, n).idx;
+    const grey = avgs.length > 0 && ps.greyWhileAvg;
+    for (const i of shown) out.push({ tr: p.traces[i], color: grey ? BEHIND : ps.traces[i].color, label: p.traces[i].label, idx: i, id: 'sweep' + i });
+    if (avgs.length && !p._avgs) p._avgs = new Map();
+    for (const { a, s } of avgs) {
+      const key = s.idx.join(',');
+      if (!p._avgs.has(key)) { if (p._avgs.size > 24) p._avgs.clear(); p._avgs.set(key, averageOf(s.idx.map((i) => p.traces[i]))); }
+      // Named averages (the Baseline / Drug conditions) carry their name into the legend, layers and tables.
+      const label = a.name ? `${a.name} (sweep${s.idx.length > 1 ? 's' : ''} ${s.text}, n = ${s.idx.length})`
+        : s.idx.length === 1 ? `Sweep ${s.text}` : `Average of sweeps ${s.text} (n = ${s.idx.length})`;
+      out.push({ tr: p._avgs.get(key), color: a.color, label, name: a.name || '', avg: s.idx.length > 1, id: 'avg' + key + (a.role ? ':' + a.role : '') });
+    }
+    for (const d of out) d.off = st.baseline.on ? meanOver(d.tr, d.tr.y, st.baseline.a, st.baseline.b) : 0;
+    return out;
+  }
+
+  // ---------- decay measurements ----------
+  // m = {a, b: measurement window (s); bA, bB: baseline window (s); pol: 'auto'|'neg'|'pos'}
+  // Peak is found on a 0.3 ms running mean, relative to the baseline-window mean.
+  function prepEvent(tr, m) {
+    const y = tr.y, dt = tr.dt, warn = [];
+    const base = meanOver(tr, y, m.bA, m.bB);
+    const ia = Math.max(0, Math.ceil((m.a - tr.t0) / dt - 1e-6)), ib = Math.min(y.length, Math.floor((m.b - tr.t0) / dt + 1e-6) + 1);
+    if (ib - ia < 12) throw new Error('The measurement window holds too few samples — widen it.');
+    const w = Math.max(1, Math.round(0.0003 / dt)), h = w >> 1;
+    const sm = (i) => { let s = 0, c = 0; for (let j = i - h; j < i - h + w; j++) if (j >= 0 && j < y.length && isFinite(y[j])) { s += y[j]; c++; } return c ? s / c - base : 0; };
+    let iMax = ia, iMin = ia, vMax = -Infinity, vMin = Infinity;
+    for (let i = ia; i < ib; i++) { const v = sm(i); if (v > vMax) { vMax = v; iMax = i; } if (v < vMin) { vMin = v; iMin = i; } }
+    const sign = m.pol === 'neg' ? -1 : m.pol === 'pos' ? 1 : Math.abs(vMin) >= Math.abs(vMax) ? -1 : 1;
+    const ip = sign < 0 ? iMin : iMax, peakZ = sign < 0 ? -vMin : vMax;
+    if (!(peakZ > 0)) throw new Error(`No ${sign < 0 ? 'inward (negative)' : 'outward (positive)'} peak relative to the baseline in this window.`);
+    if (ip <= ia + 1 || ip >= ib - 2) warn.push('The peak is at the edge of the measurement window — widen the window.');
+    if (m.bB > tr.t0 + ip * dt) warn.push('The baseline window ends after the peak — set it to a stretch before the event.');
+    return { tr, base, sign, ia, ib, ip, tp: tr.t0 + ip * dt, peakZ, peak: sign * peakZ, sm, warn };
+  }
+
+  // Biexponential decay from the peak to the window end: z(t) = a1·e^(−t/τ1) + a2·e^(−t/τ2), t from the peak.
+  // Amplitudes are solved exactly for each pair of τs (kept ≥ 0); the τs come from a log grid, then Nelder–Mead.
+  function fitBiexp(ev) {
+    const { tr, base, sign, ip, ib } = ev, y = tr.y, dt = tr.dt, N = ib - ip;
+    if (N < 10) throw new Error('Too little decay after the peak to fit — move the window end later.');
+    const z = new Float64Array(N);
+    let mean = 0;
+    for (let k = 0; k < N; k++) { z[k] = sign * (y[ip + k] - base); mean += z[k]; }
+    mean /= N;
+    let SST = 0; for (let k = 0; k < N; k++) SST += (z[k] - mean) ** 2;
+    const dur = N * dt, lo = Math.log(dt * 0.5), hi = Math.log(dur * 20);
+    function solve(t1, t2, stride) {
+      const r1 = Math.exp((-dt * stride) / t1), r2 = Math.exp((-dt * stride) / t2);
+      let e1 = 1, e2 = 1, S11 = 0, S12 = 0, S22 = 0, S1 = 0, S2 = 0, Szz = 0;
+      for (let k = 0; k < N; k += stride) { const v = z[k]; S11 += e1 * e1; S12 += e1 * e2; S22 += e2 * e2; S1 += e1 * v; S2 += e2 * v; Szz += v * v; e1 *= r1; e2 *= r2; }
+      const det = S11 * S22 - S12 * S12;
+      let a1 = -1, a2 = -1;
+      if (det > 1e-10 * S11 * S22) { a1 = (S1 * S22 - S2 * S12) / det; a2 = (S2 * S11 - S1 * S12) / det; }
+      if (!(a1 >= 0 && a2 >= 0)) { // fall back to the better single exponential
+        const b1 = Math.max(0, S1 / S11), b2 = Math.max(0, S2 / S22);
+        if (Szz - b1 * S1 <= Szz - b2 * S2) { a1 = b1; a2 = 0; } else { a1 = 0; a2 = b2; }
+      }
+      return { a1, a2, sse: Math.max(0, Szz - 2 * (a1 * S1 + a2 * S2) + a1 * a1 * S11 + 2 * a1 * a2 * S12 + a2 * a2 * S22) };
+    }
+    const stride = Math.max(1, Math.floor(N / 2000)), G = 36, taus = [];
+    const glo = Math.log(Math.max(dt, dur / 2000)), ghi = Math.log(dur * 3);
+    for (let i = 0; i < G; i++) taus.push(Math.exp(glo + ((ghi - glo) * i) / (G - 1)));
+    let best = { sse: Infinity };
+    for (let i = 0; i < G; i++) for (let j = i + 1; j < G; j++) { const r = solve(taus[i], taus[j], stride); if (r.sse < best.sse) best = { ...r, u: [Math.log(taus[i]), Math.log(taus[j])] }; }
+    const clampU = (u) => u.map((v) => Math.min(hi, Math.max(lo, v)));
+    const cost = (u) => { const c = clampU(u); return solve(Math.exp(c[0]), Math.exp(c[1]), 1).sse; };
+    // Nelder–Mead on log τ
+    let S = [best.u, [best.u[0] + 0.25, best.u[1]], [best.u[0], best.u[1] + 0.25]].map((u) => ({ u, f: cost(u) }));
+    for (let it = 0; it < 400; it++) {
+      S.sort((p, q) => p.f - q.f);
+      const [b, g, w] = S, c = [(b.u[0] + g.u[0]) / 2, (b.u[1] + g.u[1]) / 2];
+      if (Math.abs(w.f - b.f) <= 1e-12 * (b.f + 1e-30) && Math.hypot(w.u[0] - b.u[0], w.u[1] - b.u[1]) < 1e-6) break;
+      const at = (t) => { const u = [c[0] + t * (w.u[0] - c[0]), c[1] + t * (w.u[1] - c[1])]; return { u, f: cost(u) }; };
+      const r = at(-1);
+      if (r.f < b.f) { const e = at(-2); S[2] = e.f < r.f ? e : r; }
+      else if (r.f < g.f) S[2] = r;
+      else { const k = at(r.f < w.f ? -0.5 : 0.5); if (k.f < Math.min(w.f, r.f)) S[2] = k; else S = [b, ...[g, w].map((p) => { const u = [b.u[0] + (p.u[0] - b.u[0]) / 2, b.u[1] + (p.u[1] - b.u[1]) / 2]; return { u, f: cost(u) }; })]; }
+    }
+    S.sort((p, q) => p.f - q.f);
+    const u = clampU(S[0].u), r = solve(Math.exp(u[0]), Math.exp(u[1]), 1);
+    let comps = [{ a: r.a1, t: Math.exp(u[0]) }, { a: r.a2, t: Math.exp(u[1]) }].sort((p, q) => p.t - q.t);
+    const live = comps.filter((c) => c.a > 0);
+    const mono = live.length < 2 || comps[1].t / comps[0].t < 1.05;
+    const A = live.reduce((s, c) => s + c.a, 0);
+    const tw = live.reduce((s, c) => s + c.a * c.t, 0) / A;
+    const out = { N, fitEnd: tr.t0 + (ib - 1) * dt, r2: SST > 0 ? 1 - r.sse / SST : NaN, tw, mono, warn: [] };
+    if (mono) { out.tf = out.ts = tw; out.Af = sign * A; out.As = 0; out.pctFast = NaN; out.warn.push('One exponential describes this decay; τw equals that single τ.'); }
+    else { out.tf = comps[0].t; out.ts = comps[1].t; out.Af = sign * comps[0].a; out.As = sign * comps[1].a; out.pctFast = (100 * comps[0].a) / A; }
+    if (out.ts > dur * 2) out.warn.push('The slow τ is longer than the fitted stretch — extend the window end for a firmer estimate.');
+    out.curve = (t) => sign * comps.reduce((s, c) => s + c.a * Math.exp(-t / c.t), 0); // t in s from the peak, baseline-relative
+    return out;
+  }
+
+  // Charge over a fixed stretch after the peak, and its ratio to the peak (a time, in s).
+  function chargeRatio(ev, qMs) {
+    const { tr, base, sign, ip, peakZ } = ev, y = tr.y, dt = tr.dt;
+    const want = Math.max(1, Math.round(qMs / 1000 / dt)), n = Math.min(want, y.length - ip);
+    let s = 0; for (let k = 0; k < n; k++) s += sign * (y[ip + k] - base);
+    const Qz = s * dt;
+    return { Q: sign * Qz, span: n * dt, short: n < want, ratio: Qz / peakZ };
+  }
+
+  // Time from the peak until the (0.3 ms-smoothed) trace first falls to half the peak, interpolated.
+  function t50Of(ev) {
+    const { sm, sign, ip, ib, peakZ, tr } = ev, half = peakZ / 2;
+    let prev = peakZ;
+    for (let i = ip + 1; i < ib; i++) { const v = sign * sm(i); if (v <= half) return (i - 1 - ip + (prev - half) / (prev - v)) * tr.dt; prev = v; }
+    return null;
+  }
+  function chargeUnit(units) { return /^[fpnµum]?A$/.test(units) ? units.replace(/A$/, 'C') : units + '·s'; }
+
+  function extent(rec) {
+    let a = Infinity, b = -Infinity;
+    rec.panels.forEach((p) => p.traces.forEach((t) => { a = Math.min(a, t.t0); b = Math.max(b, t.t0 + (t.y.length - 1) * t.dt); }));
+    return [a, b];
+  }
+
+  // Trim a polyline to [a, b], interpolating the end points onto the window edges.
+  function clipEdges(ts, vs, a, b) {
+    const lerp = (i, t) => vs[i] + ((vs[i + 1] - vs[i]) * (t - ts[i])) / (ts[i + 1] - ts[i]);
+    let s = 0; while (s < ts.length - 1 && ts[s + 1] <= a) s++;
+    if (s < ts.length - 1 && ts[s] < a) { vs[s] = lerp(s, a); ts[s] = a; }
+    let e = ts.length - 1; while (e > s && ts[e - 1] >= b) e--;
+    if (e > s && ts[e] > b) { vs[e] = lerp(e - 1, b); ts[e] = b; }
+    ts.splice(e + 1); vs.splice(e + 1); ts.splice(0, s); vs.splice(0, s);
+  }
+
+  // ---------- SVG export ----------
+  const MM = 72 / 25.4;
+  function buildSVG(rec, st, o) {
+    const t0 = st.t0, t1 = st.t1, span = t1 - t0;
+    const tz = o.timeZero ? t0 : 0;
+    const ms = span < 2 && Math.abs(t1 - tz) < 10, tk = ms ? 1000 : 1, tUnit = ms ? 'ms' : 's';
+    const fs = o.fontPt, lw = o.linePt, W = o.widthMM * MM, PH = o.panelMM * MM;
+    const font = `font-family="Helvetica, Arial, sans-serif" font-size="${fs}"`;
+    const panels = rec.panels.map((p, i) => i).filter((i) => st.panels[i].include);
+    if (!panels.length) throw new Error('Tick at least one panel to export.');
+    const axes = o.style === 'axes';
+    const lists = panels.map((pi) => drawList(rec, st, pi));
+    // A legend only earns its place where a panel overlays several traces. Sweeps that share
+    // a colour (e.g. grey behind an average) become one entry such as "Sweeps 1–30".
+    const legendItems = [];
+    const addItem = (it) => { if (!legendItems.some((x) => x.label === it.label && x.color === it.color)) legendItems.push(it); };
+    if (o.legend && !o.mono) lists.forEach((Ls) => {
+      if (Ls.length < 2) return;
+      const byColor = new Map();
+      Ls.forEach((d) => { if (d.idx != null) { if (!byColor.has(d.color)) byColor.set(d.color, []); byColor.get(d.color).push(d); } });
+      for (const [c, ds] of byColor) addItem({ label: ds.length === 1 ? ds[0].label : 'Sweeps ' + compressIdx(ds.map((d) => d.idx)), color: c });
+      Ls.forEach((d) => { if (d.idx == null) addItem({ label: d.label, color: d.color, avg: d.avg }); });
+    });
+    const showLegend = legendItems.length > 1;
+    const L = axes ? fs * 6.2 : 4, R = axes ? 8 : fs * 5.2, G = fs * 1.4, B = axes ? fs * 4 : fs * 2.6;
+    const legRows = [];
+    if (showLegend) {
+      let x = L, row = [];
+      for (const it of legendItems) {
+        const w = fs * 2.3 + it.label.length * fs * 0.52 + fs * 1.4;
+        if (row.length && x + w > W - 4) { legRows.push(row); row = []; x = L; }
+        row.push({ it, x }); x += w;
+      }
+      legRows.push(row);
+    }
+    const T = 6 + (showLegend ? legRows.length * fs * 1.6 + fs * 0.4 : 0);
+    const pw = W - L - R, H = T + panels.length * PH + (panels.length - 1) * G + B;
+    const X = (t) => L + ((t - t0) / span) * pw;
+    const nb = o.detail === 'full' ? 0 : o.detail === 'high' ? 10000 : 3000;
+    const used = new Set(), f2 = (v) => (Math.round(v * 100) / 100).toString();
+    const out = [];
+    out.push(`<?xml version="1.0" encoding="UTF-8"?>`);
+    out.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${f2(W / MM)}mm" height="${f2(H / MM)}mm" viewBox="0 0 ${f2(W)} ${f2(H)}">`);
+    out.push(`<title>${esc(rec.name)}</title>`);
+    out.push(`<desc>${esc(rec.source)} · window ${t0.toFixed(4)}–${t1.toFixed(4)} s${st.baseline.on ? ` · baseline-subtracted (${st.baseline.a}–${st.baseline.b} s)` : ''}</desc>`);
+    const defs = [];
+    const body = [];
+    panels.forEach((pi, k) => {
+      const p = rec.panels[pi], ps = st.panels[pi], top = T + k * (PH + G), bot = top + PH;
+      const items = lists[k].map((d) => {
+        const [i0, i1] = idxRange(d.tr, t0, t1);
+        const env = envelope(d.tr.y, i0, i1, nb);
+        return { d, env };
+      });
+      let lo = Infinity, hi = -Infinity;
+      if (ps.auto && ps.lockY) [lo, hi] = ps.lockY; // scale held while stepping through sweeps
+      else if (ps.auto) {
+        for (const { d, env } of items) for (let i = 0; i < env.ys.length; i++) { const v = env.ys[i] - d.off; if (v < lo) lo = v; if (v > hi) hi = v; }
+        if (!isFinite(lo)) { lo = -1; hi = 1; }
+        if (hi - lo < 1e-12) { lo -= 1; hi += 1; }
+        const padv = (hi - lo) * 0.04; lo -= padv; hi += padv;
+      } else { lo = +ps.ymin; hi = +ps.ymax; }
+      const Y = (v) => bot - ((v - lo) / (hi - lo)) * PH;
+      const pid = safeId(p.label + (p.units ? '_' + p.units : ''), used);
+      let clip = '';
+      if (!ps.auto || ps.lockY) {
+        const needs = items.some(({ d, env }) => env.ys.some((v) => v - d.off < lo || v - d.off > hi));
+        if (needs) { const cid = safeId(pid + '_clip', used); defs.push(`<clipPath id="${cid}"><rect x="${f2(L)}" y="${f2(top)}" width="${f2(pw)}" height="${f2(PH)}"/></clipPath>`); clip = ` clip-path="url(#${cid})"`; }
+      }
+      body.push(`<g id="${pid}">`);
+      body.push(`<g id="${safeId(pid + '_traces', used)}"${clip} fill="none" stroke-width="${lw}" stroke-linejoin="round" stroke-linecap="round">`);
+      for (const { d, env } of items) {
+        if (!env.xs.length) continue;
+        const parts = [], ts = [], vs = [];
+        for (let i = 0; i < env.xs.length; i++) { const v = env.ys[i]; if (isFinite(v)) { ts.push(d.tr.t0 + env.xs[i] * d.tr.dt); vs.push(v - d.off); } }
+        clipEdges(ts, vs, t0, t1);
+        for (let i = 0; i < ts.length; i++) parts.push(f2(X(ts[i])) + ',' + f2(Y(vs[i])));
+        if (!parts.length) continue;
+        const col = o.mono ? INK : d.color;
+        body.push(`<path id="${safeId(d.label, used)}" stroke="${col}"${d.avg ? ` stroke-width="${f2(lw * 1.4)}"` : ''} d="M${parts[0]}L${parts.slice(1).join(' ')}"/>`);
+      }
+      body.push(`</g>`);
+      const ax = [], lab = p.label + (p.units ? ` (${p.units})` : '');
+      if (axes) {
+        const step = niceStep(hi - lo, Math.max(2, Math.round(PH / (fs * 3))));
+        ax.push(`<line x1="${f2(L)}" y1="${f2(top)}" x2="${f2(L)}" y2="${f2(bot)}"/>`);
+        const txt = [];
+        for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step) {
+          const y = Y(v);
+          ax.push(`<line x1="${f2(L - 3)}" y1="${f2(y)}" x2="${f2(L)}" y2="${f2(y)}"/>`);
+          txt.push(`<text x="${f2(L - 4.5)}" y="${f2(y + fs * 0.35)}" text-anchor="end">${esc(fmtTick(v, step))}</text>`);
+        }
+        txt.push(`<text transform="translate(${f2(L - fs * 5)},${f2((top + bot) / 2)}) rotate(-90)" text-anchor="middle">${esc(lab)}</text>`);
+        if (k === panels.length - 1) {
+          const tstep = niceStep(span * tk, Math.max(3, Math.round(pw / (fs * 7))));
+          ax.push(`<line x1="${f2(L)}" y1="${f2(bot)}" x2="${f2(L + pw)}" y2="${f2(bot)}"/>`);
+          for (let v = Math.ceil(((t0 - tz) * tk) / tstep) * tstep; v <= (t1 - tz) * tk + tstep * 1e-6; v += tstep) {
+            const x = X(v / tk + tz);
+            ax.push(`<line x1="${f2(x)}" y1="${f2(bot)}" x2="${f2(x)}" y2="${f2(bot + 3)}"/>`);
+            txt.push(`<text x="${f2(x)}" y="${f2(bot + 4 + fs)}" text-anchor="middle">${esc(fmtTick(v, tstep))}</text>`);
+          }
+          txt.push(`<text x="${f2(L + pw / 2)}" y="${f2(bot + 6 + fs * 2.4)}" text-anchor="middle">Time (${tUnit})</text>`);
+        }
+        body.push(`<g id="${safeId(pid + '_axes', used)}" fill="none" stroke="${INK}" stroke-width="0.5">${ax.join('')}</g>`);
+        body.push(`<g id="${safeId(pid + '_labels', used)}" fill="${INK}" ${font}>${txt.join('')}</g>`);
+      }
+      // Scale bar, in every export: a vertical bar per channel, the time bar once (last channel). With axes it sits
+      // inside the bottom-right corner; on its own it sits just outside the data, at the bottom-right corner.
+      {
+        const sb = scaleBar(p.units, lo, hi, span, o), xpx = (sb.t / span) * pw, ypx = (sb.y / (hi - lo)) * PH;
+        const labW = sb.yLabel.length * fs * 0.56 + 4;
+        const xc = axes ? L + pw - labW : L + pw + 3, yc = axes ? bot - fs * 1.8 : bot + 2;
+        const sl = [`<line x1="${f2(xc)}" y1="${f2(yc)}" x2="${f2(xc)}" y2="${f2(yc - ypx)}"/>`];
+        const st_ = [`<text x="${f2(xc + 3)}" y="${f2(yc - ypx / 2 + fs * 0.35)}">${esc(sb.yLabel)}</text>`];
+        if (k === panels.length - 1) {
+          sl.push(`<line x1="${f2(xc - xpx)}" y1="${f2(yc)}" x2="${f2(xc)}" y2="${f2(yc)}"/>`);
+          st_.push(`<text x="${f2(xc - xpx / 2)}" y="${f2(yc + 2 + fs)}" text-anchor="middle">${esc(sb.tLabel)}</text>`);
+        }
+        body.push(`<g id="${safeId(pid + '_scale_bar', used)}"><g fill="none" stroke="${INK}" stroke-width="${f2(Math.max(lw, 0.75) * 1.3)}" stroke-linecap="square">${sl.join('')}</g><g fill="${INK}" ${font}>${st_.join('')}</g></g>`);
+      }
+      body.push(`</g>`);
+    });
+    if (showLegend) {
+      const lg = [];
+      legRows.forEach((row, r) => {
+        const y = 6 + r * fs * 1.6;
+        for (const { it, x } of row) {
+          lg.push(`<line x1="${f2(x)}" y1="${f2(y + fs * 0.6)}" x2="${f2(x + fs * 1.8)}" y2="${f2(y + fs * 0.6)}" stroke="${it.color}" stroke-width="${f2(Math.max(lw, 1) * (it.avg ? 1.4 : 1))}"/>`);
+          lg.push(`<text x="${f2(x + fs * 2.3)}" y="${f2(y + fs * 0.95)}" fill="${INK}" ${font}>${esc(it.label)}</text>`);
+        }
+      });
+      body.push(`<g id="legend">${lg.join('')}</g>`);
+    }
+    if (defs.length) out.push(`<defs>${defs.join('')}</defs>`);
+    out.push(...body, '</svg>');
+    return out.join('\n');
+  }
+
+  // ---------- CSV export (full resolution within the window) ----------
+  function buildCSV(rec, st, o) {
+    const cols = [];
+    rec.panels.forEach((p, pi) => {
+      if (!st.panels[pi].include) return;
+      drawList(rec, st, pi).forEach((d) => cols.push({ d, name: `${p.label} ${d.label}${p.units ? ' (' + p.units + ')' : ''}` }));
+    });
+    if (!cols.length) throw new Error('Tick at least one panel to export.');
+    const ref = cols[0].d.tr, tz = o.timeZero ? st.t0 : 0;
+    const i0 = Math.max(0, Math.ceil((st.t0 - ref.t0) / ref.dt - 1e-6)), i1 = Math.min(ref.y.length, Math.floor((st.t1 - ref.t0) / ref.dt + 1e-6) + 1);
+    const head = ['Time (s)', ...cols.map((c) => '"' + c.name.replace(/"/g, '""') + '"')].join(',');
+    const chunks = [head + '\n'];
+    let buf = [];
+    for (let i = i0; i < i1; i++) {
+      const t = ref.t0 + i * ref.dt;
+      const row = [(t - tz).toFixed(6)];
+      for (const c of cols) {
+        const tr = c.d.tr, j = Math.round((t - tr.t0) / tr.dt);
+        row.push(j >= 0 && j < tr.y.length ? String(+(tr.y[j] - c.d.off).toPrecision(7)) : '');
+      }
+      buf.push(row.join(','));
+      if (buf.length === 20000) { chunks.push(buf.join('\n') + '\n'); buf = []; }
+    }
+    if (buf.length) chunks.push(buf.join('\n') + '\n');
+    return { chunks, rows: i1 - i0 };
+  }
+
+  // Default per-file view state
+  function defaultState(rec) {
+    let [a, b] = extent(rec);
+    const dt0 = rec.panels[0].traces[0].dt;
+    if (a > 0 && a <= dt0 * 1.01) a = 0; // AxoGraph time often starts one sample in
+    return {
+      t0: a, t1: b, full: [a, b],
+      baseline: { on: false, a: +a.toFixed(4), b: +(a + Math.min(0.05, (b - a) * 0.05)).toFixed(4) },
+      panels: rec.panels.map((p) => ({
+        include: true, auto: true, ymin: '', ymax: '', show: 'all', avgs: [{ expr: '', color: avgColor(0) }], greyWhileAvg: true,
+        traces: p.traces.map((t, i) => ({ color: defaultColor(i, p.traces.length) }))
+      }))
+    };
+  }
+
+  const api = { averageOf, scaleBar, fmtTime, parseFile, envelope, envelopeFast, idxRange, drawList, canAverage, parseSweeps, compressIdx, avgColor, extent, buildSVG, buildCSV,
+    prepEvent, fitBiexp, chargeRatio, t50Of, chargeUnit, meanOver,
+    defaultState, niceStep, niceBar, fmtTick, fmtDur, esc, INK, SLOTS, GREY };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.TraceCore = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
+</script>
+<script>
+/* AnCore: experiments (groups × recordings), summary statistics and figure-ready SVG graphs.
+   Pure functions, shared by the Analysis page and the test script. Needs TraceCore for ticks. */
+(function (root) {
+  'use strict';
+  const MM = 72 / 25.4, INK = '#191919', SLOTS = ['#257de0', '#f47230', '#00b894'], OTHER = '#8a8a8a';
+  const groupColor = (k) => (k === 0 ? INK : k <= SLOTS.length ? SLOTS[k - 1] : OTHER);
+  const rid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4);
+  const fin = (v) => typeof v === 'number' && isFinite(v);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const PLOT = { type: 'bars', err: 'sem', wMM: 60, hMM: 60, fontPt: 8, showN: true };
+
+  function stats(vals) {
+    const v = vals.filter(fin), n = v.length;
+    if (!n) return { n: 0, mean: NaN, sd: NaN, sem: NaN, median: NaN };
+    const mean = v.reduce((a, b) => a + b, 0) / n;
+    const sd = n > 1 ? Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1)) : NaN;
+    const s = [...v].sort((a, b) => a - b), median = n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+    return { n, mean, sd, sem: n > 1 ? sd / Math.sqrt(n) : NaN, median };
+  }
+
+  function newExperiment(name, measure, unit) {
+    const t = Date.now();
+    return { id: rid(), name: name || 'New experiment', measure: measure || 'Value', unit: unit || '', createdAt: t, updatedAt: t,
+      groups: [{ id: rid(), name: 'Group 1', color: groupColor(0) }, { id: rid(), name: 'Group 2', color: groupColor(1) }],
+      rows: [], plot: { ...PLOT } };
+  }
+
+  // Whatever is stored (or arrives from another device) is made into a well-formed experiment.
+  function normalize(e, id) {
+    const s = (x, d) => (typeof x === 'string' ? x.slice(0, 200) : d);
+    const groups = (Array.isArray(e.groups) ? e.groups : []).filter((g) => g && typeof g.id === 'string')
+      .map((g, k) => ({ id: g.id, name: s(g.name, 'Group ' + (k + 1)), color: /^#[0-9a-f]{6}$/i.test(g.color) ? g.color : groupColor(k) }));
+    const rows = (Array.isArray(e.rows) ? e.rows : []).filter((r) => r && typeof r.id === 'string').map((r) => {
+      const v = {}; if (r.v && typeof r.v === 'object') for (const g of groups) if (fin(r.v[g.id])) v[g.id] = r.v[g.id];
+      return { id: r.id, label: s(r.label, ''), v };
+    });
+    const p = { ...PLOT, ...(e.plot && typeof e.plot === 'object' ? e.plot : {}) };
+    if (!['bars', 'dots', 'paired'].includes(p.type)) p.type = 'bars';
+    if (!['sem', 'sd'].includes(p.err)) p.err = 'sem';
+    for (const k of ['wMM', 'hMM', 'fontPt']) if (!(fin(p[k]) && p[k] > 0)) p[k] = PLOT[k];
+    return { id: id || e.id || rid(), name: s(e.name, 'Experiment'), measure: s(e.measure, 'Value'), unit: s(e.unit, ''),
+      createdAt: fin(e.createdAt) ? e.createdAt : Date.now(), updatedAt: fin(e.updatedAt) ? e.updatedAt : Date.now(), groups, rows, plot: p };
+  }
+
+  // Values sent from a recording: one row per recording (matched by label), one column per condition (matched by name).
+  function addValues(e, label, items) {
+    const key = (x) => String(x).trim().toLowerCase();
+    const untouched = e.groups.every((g, k) => g.name === 'Group ' + (k + 1)) && !e.rows.some((r) => Object.keys(r.v).length);
+    if (untouched) { e.groups = []; e.rows = []; }
+    let row = e.rows.find((r) => key(r.label) === key(label) && label.trim());
+    const updated = !!row;
+    if (!row) { row = { id: rid(), label: label.trim() || 'Recording ' + (e.rows.length + 1), v: {} }; e.rows.push(row); }
+    for (const it of items) {
+      if (!fin(it.v)) continue;
+      let g = e.groups.find((x) => key(x.name) === key(it.group));
+      if (!g) { g = { id: rid(), name: String(it.group).slice(0, 200), color: /^#[0-9a-f]{6}$/i.test(it.color || '') ? it.color : groupColor(e.groups.length) }; e.groups.push(g); }
+      row.v[g.id] = it.v;
+    }
+    e.updatedAt = Date.now();
+    return { updated, row: row.label };
+  }
+
+  function safeId(s, used) {
+    let b = String(s).replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'layer';
+    if (!/^[A-Za-z_]/.test(b)) b = 'L_' + b;
+    let id = b, k = 2; while (used.has(id)) id = b + '_' + k++; used.add(id); return id;
+  }
+
+  // A figure panel in points, sized in mm: bars with points, points with mean, or paired before–after lines.
+  function graphSVG(e, opt) {
+    const TC = root.TraceCore, P = { ...PLOT, ...e.plot }, fs = P.fontPt, W = P.wMM * MM, H = P.hMM * MM, f2 = (v) => (Math.round(v * 100) / 100).toString();
+    const titles = !(opt && opt.forExport), used = new Set();
+    const G = e.groups.map((g) => { const vals = e.rows.map((r) => r.v[g.id]).filter(fin); return { g, vals, s: stats(vals) }; });
+    const errOf = (x) => { const v = P.err === 'sd' ? x.s.sd : x.s.sem; return fin(v) ? v : 0; };
+    const ext = []; G.forEach((x) => { ext.push(...x.vals); if (x.s.n) ext.push(x.s.mean - errOf(x), x.s.mean + errOf(x)); });
+    let lo = ext.length ? Math.min(...ext) : 0, hi = ext.length ? Math.max(...ext) : 1;
+    if (P.type === 'bars') { lo = Math.min(0, lo); hi = Math.max(0, hi); }
+    if (hi - lo < 1e-12) { hi += Math.abs(hi) * 0.1 || 1; if (P.type !== 'bars') lo -= Math.abs(lo) * 0.1 || 1; }
+    { const pad = (hi - lo) * 0.05; hi += hi > 0 || P.type !== 'bars' ? pad : 0; if (P.type !== 'bars' || lo < 0) lo -= pad; } // points clear of the axes
+    const step = TC.niceStep(hi - lo, 5);
+    lo = Math.floor(lo / step + 1e-9) * step; hi = Math.ceil(hi / step - 1e-9) * step;
+    const nG = Math.max(1, G.length), L = fs * 6.8, R = 4, T = fs * 0.9, slot = (W - L - R) / nG;
+    // group names wrap onto up to three lines to fit their slot
+    const wrap = (name) => {
+      const max = Math.max(4, Math.floor((slot * 0.98) / (fs * 0.55))), lines = [];
+      for (const w of String(name).split(/\s+/).filter(Boolean)) {
+        const last = lines[lines.length - 1];
+        if (last != null && (last + ' ' + w).length <= max) lines[lines.length - 1] = last + ' ' + w; else lines.push(w);
+      }
+      return lines.length > 3 ? [...lines.slice(0, 2), lines.slice(2).join(' ')] : lines.length ? lines : [''];
+    };
+    G.forEach((x) => { x.lines = wrap(x.g.name); });
+    const nl = Math.max(1, ...G.map((x) => x.lines.length));
+    const B = fs * 0.5 + nl * fs * 1.15 + (P.showN ? fs * 1.15 : 0) + fs * 0.3;
+    const pw = W - L - R, ph = Math.max(10, H - T - B), Y = (v) => T + ((hi - v) / (hi - lo)) * ph, cx = (k) => L + slot * (k + 0.5);
+    const font = `font-family="Helvetica, Arial, sans-serif" font-size="${fs}"`;
+    const o = [`<?xml version="1.0" encoding="UTF-8"?>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${f2(W / MM)}mm" height="${f2(H / MM)}mm" viewBox="0 0 ${f2(W)} ${f2(H)}">`,
+      `<title>${esc(e.name)}</title>`];
+    // axes
+    const ax = [`<line x1="${f2(L)}" y1="${f2(T)}" x2="${f2(L)}" y2="${f2(T + ph)}"/>`, `<line x1="${f2(L)}" y1="${f2(T + ph)}" x2="${f2(L + pw)}" y2="${f2(T + ph)}"/>`];
+    const tx = [];
+    for (let v = lo; v <= hi + step * 1e-6; v += step) {
+      const y = Y(v);
+      ax.push(`<line x1="${f2(L - 3)}" y1="${f2(y)}" x2="${f2(L)}" y2="${f2(y)}"/>`);
+      tx.push(`<text x="${f2(L - 4.5)}" y="${f2(y + fs * 0.35)}" text-anchor="end">${esc(TC.fmtTick(Math.abs(v) < step * 1e-6 ? 0 : v, step))}</text>`);
+    }
+    if (lo < 0 && hi > 0) ax.push(`<line x1="${f2(L)}" y1="${f2(Y(0))}" x2="${f2(L + pw)}" y2="${f2(Y(0))}" stroke-dasharray="2 2"/>`);
+    tx.push(`<text transform="translate(${f2(fs * 1.1)},${f2(T + ph / 2)}) rotate(-90)" text-anchor="middle">${esc(e.measure + (e.unit ? ` (${e.unit})` : ''))}</text>`);
+    G.forEach((x, k) => {
+      const y1 = T + ph + fs * 1.45;
+      tx.push(`<text x="${f2(cx(k))}" y="${f2(y1)}" text-anchor="middle">${x.lines.map((ln, i) => `<tspan x="${f2(cx(k))}" dy="${i ? f2(fs * 1.15) : 0}">${esc(ln)}</tspan>`).join('')}</text>`);
+      if (P.showN) tx.push(`<text x="${f2(cx(k))}" y="${f2(y1 + nl * fs * 1.15)}" text-anchor="middle" font-size="${f2(fs * 0.85)}" fill="#5f5b54">n = ${x.s.n}</text>`);
+    });
+    o.push(`<g id="axes" fill="none" stroke="${INK}" stroke-width="0.6">${ax.join('')}</g>`);
+    // paired lines first, under the points
+    const rowsOrder = e.rows;
+    if (P.type === 'paired') {
+      const pl = [];
+      for (const r of rowsOrder) {
+        const pts = G.map((x, k) => (fin(r.v[x.g.id]) ? [cx(k), Y(r.v[x.g.id])] : null)).filter(Boolean);
+        if (pts.length > 1) pl.push(`<polyline points="${pts.map((p) => f2(p[0]) + ',' + f2(p[1])).join(' ')}"/>`);
+      }
+      o.push(`<g id="paired_lines" fill="none" stroke="#9a9a9a" stroke-width="0.75">${pl.join('')}</g>`);
+    }
+    const pr = fs * 0.32;
+    G.forEach((x, k) => {
+      const c = x.g.color, gid = safeId(x.g.name, used), part = [], c0 = cx(k), err = errOf(x), has = x.s.n > 0;
+      if (P.type === 'bars' && has) {
+        const bw = slot * 0.56, y0 = Y(0), ym = Y(x.s.mean);
+        part.push(`<rect id="${safeId(x.g.name + '_bar', used)}" x="${f2(c0 - bw / 2)}" y="${f2(Math.min(y0, ym))}" width="${f2(bw)}" height="${f2(Math.abs(y0 - ym))}" fill="${c}" fill-opacity="0.22" stroke="${c}" stroke-width="0.9"/>`);
+      }
+      const ex = P.type === 'paired' ? c0 + slot * 0.3 : c0, cap = slot * 0.09;
+      if (has && err > 0) part.push(`<g id="${safeId(x.g.name + '_error', used)}" fill="none" stroke="${INK}" stroke-width="0.9"><line x1="${f2(ex)}" y1="${f2(Y(x.s.mean - err))}" x2="${f2(ex)}" y2="${f2(Y(x.s.mean + err))}"/><line x1="${f2(ex - cap)}" y1="${f2(Y(x.s.mean + err))}" x2="${f2(ex + cap)}" y2="${f2(Y(x.s.mean + err))}"/><line x1="${f2(ex - cap)}" y1="${f2(Y(x.s.mean - err))}" x2="${f2(ex + cap)}" y2="${f2(Y(x.s.mean - err))}"/></g>`);
+      if (has && P.type !== 'bars') { const mw = P.type === 'paired' ? slot * 0.14 : slot * 0.22; part.push(`<line id="${safeId(x.g.name + '_mean', used)}" x1="${f2(ex - mw)}" y1="${f2(Y(x.s.mean))}" x2="${f2(ex + mw)}" y2="${f2(Y(x.s.mean))}" stroke="${INK}" stroke-width="1.6"/>`); }
+      const pts = [];
+      rowsOrder.forEach((r, i) => {
+        const v = r.v[x.g.id]; if (!fin(v)) return;
+        const jit = P.type === 'paired' ? 0 : ((((i * 0.6180339887) % 1) - 0.5) * slot * 0.34);
+        pts.push(`<circle cx="${f2(c0 + jit)}" cy="${f2(Y(v))}" r="${f2(pr)}" fill="${c}" stroke="#ffffff" stroke-width="0.4">${titles ? `<title>${esc(`${r.label || 'Row ' + (i + 1)}: ${+v.toPrecision(5)}${e.unit ? ' ' + e.unit : ''}`)}</title>` : ''}</circle>`);
+      });
+      if (pts.length) part.push(`<g id="${safeId(x.g.name + '_points', used)}">${pts.join('')}</g>`);
+      o.push(`<g id="${gid}">${part.join('')}</g>`);
+    });
+    o.push(`<g id="labels" fill="${INK}" ${font}>${tx.join('')}</g>`, '</svg>');
+    return o.join('\n');
+  }
+
+  function table(e, digits) {
+    const fmt = (v) => (fin(v) ? String(+v.toPrecision(digits || 6)) : '');
+    const out = [['Recording', ...e.groups.map((g) => g.name)], ...e.rows.map((r) => [r.label, ...e.groups.map((g) => fmt(r.v[g.id]))])];
+    out.push([], ['Group', 'n', 'Mean', 'SEM', 'SD', 'Median']);
+    for (const g of e.groups) { const s = stats(e.rows.map((r) => r.v[g.id])); out.push([g.name, s.n, fmt(s.mean), fmt(s.sem), fmt(s.sd), fmt(s.median)]); }
+    return out;
+  }
+
+  const api = { stats, newExperiment, normalize, addValues, graphSVG, table, groupColor, rid, fin, PLOT };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AnCore = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
+</script>
+<script>
+/* Outside Claude, Save SVG / Save CSV download through the browser instead (same shape as Claude's downloads API). */
+window.ETEBrowserDownloads = {
+  save({ filename, data }) {
+    const url = URL.createObjectURL(data), a = document.createElement('a');
+    a.href = url; a.download = filename; a.hidden = true;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    return Promise.resolve();
+  }
+};
+</script>
+
+<script>
+{
+const C = window.TraceCore;
+const KKEY = 'ete.keys.v1';
+let keysOn = true; try { keysOn = localStorage.getItem(KKEY) !== 'off'; } catch (e) {}
+const $ = (id) => document.getElementById(id);
+const fig = $('fig'), cv = $('cv'), ctx = cv.getContext('2d');
+const files = []; let cur = -1, dl = window.claude && window.claude.use ? null : window.ETEBrowserDownloads;
+const rt = { ranges: [], hover: null, sel: null, drag: null, ovCache: null, layout: null, raf: 0 };
+
+// ---------- export options, remembered on this computer ----------
+const OKEY = 'ete.export.v1';
+const defOpts = { widthMM: 180, panelMM: 45, style: 'bars', linePt: 0.6, fontPt: 8, detail: 'standard', timeZero: true, mono: false, legend: true, barMs: 100, barPA: 100 };
+let opts = { ...defOpts };
+try { Object.assign(opts, JSON.parse(localStorage.getItem(OKEY) || '{}')); } catch (e) {}
+const optMap = { oW: 'widthMM', oH: 'panelMM', oStyle: 'style', oLw: 'linePt', oFs: 'fontPt', oDetail: 'detail', oTz: 'timeZero', oMono: 'mono', oLeg: 'legend', oBarMs: 'barMs', oBarPA: 'barPA' };
+for (const [id, k] of Object.entries(optMap)) {
+  const el = $(id);
+  if (el.type === 'checkbox') el.checked = !!opts[k]; else el.value = opts[k];
+  el.addEventListener('change', () => {
+    let v = el.type === 'checkbox' ? el.checked : el.type === 'number' ? parseFloat(el.value) : el.value;
+    if (el.type === 'number' && !(v > 0)) { v = defOpts[k]; el.value = v; }
+    opts[k] = v;
+    try { localStorage.setItem(OKEY, JSON.stringify(opts)); } catch (e) {}
+    summary(); draw();
+  });
+}
+
+// ---------- sample data (synthetic paired-pulse EPSCs) ----------
+function sampleRec() {
+  const dt = 1e-4, n = 5000, traces = [];
+  let seed = 7; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+  const epsc = (t) => (t <= 0 ? 0 : (Math.exp(-t / 0.009) - Math.exp(-t / 0.0015)) / 0.6);
+  for (let s = 0; s < 3; s++) {
+    const y = new Float32Array(n), a1 = -260 * (1 + 0.12 * gauss()), a2 = a1 * (1.55 + 0.1 * gauss());
+    let nz = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i * dt; nz = nz * 0.6 + gauss() * 4;
+      let v = nz + a1 * epsc(t - 0.1015) + a2 * epsc(t - 0.1515);
+      if (Math.abs(t - 0.1) < 3e-4 || Math.abs(t - 0.15) < 3e-4) v -= 900 * Math.exp(-Math.abs(t - (t < 0.125 ? 0.1 : 0.15)) / 1e-4);
+      y[i] = v;
+    }
+    traces.push({ label: 'Sweep ' + (s + 1), t0: 0, dt, y });
+  }
+  return { name: 'Paired-pulse EPSCs (synthetic sample)', source: 'Sample', meta: ['3 sweeps · 10 kHz · 500 ms'], sample: true,
+    panels: [{ label: 'Current', units: 'pA', traces }] };
+}
+
+// ---------- files ----------
+function addRec(rec) {
+  const st = C.defaultState(rec);
+  files.push({ rec, st });
+  return files.length - 1;
+}
+async function openFiles(list) {
+  const arr = [...list];
+  if (!arr.length) return;
+  if (files.length && files[0].rec.sample) { files.splice(0, 1); cur = Math.max(-1, cur - 1); }
+  let last = -1;
+  for (const f of arr) {
+    const ph = { rec: null, name: f.name, loading: true };
+    files.push(ph); renderFiles();
+    try {
+      const buf = await f.arrayBuffer();
+      await new Promise((r) => setTimeout(r, 20));
+      const rec = C.parseFile(f.name, buf);
+      ph.rec = rec; ph.st = C.defaultState(rec); delete ph.loading;
+      last = files.indexOf(ph);
+    } catch (e) { ph.err = e.message || String(e); delete ph.loading; }
+    renderFiles();
+  }
+  if (last >= 0) select(last); else renderFiles();
+}
+function renderFiles() {
+  $('sampleNote').hidden = !(files[0] && files[0].rec && files[0].rec.sample);
+  const ul = $('fileList'); ul.textContent = '';
+  files.forEach((f, i) => {
+    const li = document.createElement('li'); if (i === cur) li.className = 'on';
+    const b = document.createElement('button'); b.className = 'pick';
+    const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = f.rec ? f.rec.name : f.name;
+    const mt = document.createElement('span'); mt.className = 'mt';
+    if (f.loading) mt.textContent = 'Reading…';
+    else if (f.err) { mt.textContent = f.err; mt.classList.add('err'); }
+    else mt.textContent = f.rec.source + ' · ' + f.rec.meta[f.rec.meta.length - 1];
+    b.append(nm, mt); b.disabled = !f.rec; b.onclick = () => select(i);
+    const x = document.createElement('button'); x.className = 'x'; x.textContent = '×'; x.setAttribute('aria-label', 'Close ' + nm.textContent);
+    x.onclick = () => { files.splice(i, 1); if (cur >= files.length || cur === i) cur = files.findIndex((g) => g.rec); else if (i < cur) cur--; select(cur); };
+    li.append(b, x); ul.append(li);
+  });
+}
+function F() { return cur >= 0 && files[cur] && files[cur].rec ? files[cur] : null; }
+function select(i) {
+  cur = i; rt.ovCache = null; rt.hover = null;
+  renderFiles(); renderPanels(); syncView(); syncBaseline(); sizeFig(); renderMeasCtl(); draw(); summary();
+  const f = F();
+  $('recName').textContent = f ? f.rec.name : 'No file open';
+  $('recMeta').textContent = f ? f.rec.source + ' · ' + f.rec.meta.join(' · ') : '';
+  $('saveSvg').disabled = !f || !dl; $('saveCsv').disabled = !f || !dl; $('copySvg').disabled = !f;
+}
+
+// ---------- channel/sweep controls ----------
+// Sweeps are chosen by typing ranges ("1-10, 14"); each average row is its own range and colour.
+function el(tag, props, ...kids) { const e = document.createElement(tag); Object.assign(e, props || {}); for (const k of kids) e.append(k); return e; }
+function tagged(e, k, pi, extra) { e.dataset.k = k; e.dataset.p = pi; for (const [a, v] of Object.entries(extra || {})) e.dataset[a] = v; return e; }
+function sweepFeedback(fb, expr, n, kind) {
+  const r = C.parseSweeps(expr, n);
+  fb.classList.toggle('bad', !!r.err);
+  if (r.err) fb.textContent = r.err;
+  else if (kind === 'avg') fb.textContent = r.idx.length ? (r.idx.length === 1 ? `Sweep ${r.text} only (one sweep)` : `Mean of ${r.idx.length} sweeps: ${r.text}`) : '';
+  else fb.textContent = r.idx.length ? `Drawing ${r.idx.length === n ? 'all ' + n : r.idx.length + ' of ' + n} sweeps` : 'No individual sweeps drawn';
+  return r;
+}
+function renderPanels(focus) {
+  const host = $('panelCtl'); host.textContent = '';
+  let toFocus = null;
+  const f = F(); if (!f) return;
+  f.rec.panels.forEach((p, pi) => {
+    const ps = f.st.panels[pi], n = p.traces.length, d = el('div', { className: 'pnl' });
+    const chk = (k, val, aria) => { const i = tagged(el('input', { type: 'checkbox', checked: !!val }), k, pi); if (aria) i.setAttribute('aria-label', aria); return i; };
+    const col = (val, k, extra, aria) => { const i = tagged(el('input', { type: 'color', value: val }), k, pi, extra); i.setAttribute('aria-label', aria || 'Colour'); return i; };
+    const head = el('div', { className: 'row' }, el('label', {}, chk('include', ps.include, 'Show and export ' + p.label), el('b', { textContent: p.label }), el('span', { className: 'u', textContent: p.units + (n > 1 ? ` · ${n} sweeps` : '') })));
+    if (n === 1) head.append(col(ps.traces[0].color, 'color', { t: 0 }));
+    d.append(head);
+    if (n > 1) {
+      if (C.canAverage(p)) {
+        d.append(el('div', { className: 'sub', textContent: 'Average sweeps' }));
+        ps.avgs.forEach((a, ai) => {
+          if (a.name) d.append(el('div', { className: 'nm2', textContent: a.name }));
+          const inp = tagged(el('input', { type: 'text', value: a.expr, placeholder: ai ? 'e.g. 21-30' : 'e.g. 1-10', className: 'num', autocomplete: 'off', spellcheck: false }), 'avgExpr', pi, { a: ai });
+          inp.setAttribute('aria-label', `Sweeps to average (row ${ai + 1})`);
+          const rm = tagged(el('button', { className: 'x2', textContent: '×', type: 'button' }), 'avgDel', pi, { a: ai });
+          rm.setAttribute('aria-label', 'Remove this average'); rm.hidden = ps.avgs.length === 1 && !a.expr;
+          const fb = el('div', { className: 'fb' }); fb.id = `fb-${pi}-${ai}`;
+          d.append(el('div', { className: 'avr' }, inp, col(a.color, 'avgColor', { a: ai }, 'Average colour'), rm), fb);
+          sweepFeedback(fb, a.expr, n, 'avg');
+          if (focus && focus.p === pi && focus.a === ai) toFocus = inp;
+        });
+        d.append(tagged(el('button', { className: 'lnk', type: 'button', textContent: '+ Add another average' }), 'avgAdd', pi));
+      } else d.append(el('div', { className: 'fb', textContent: 'These sweeps differ in timing, so they can’t be averaged.' }));
+      d.append(el('div', { className: 'sub', textContent: 'Show individual sweeps' }));
+      const sh = tagged(el('input', { type: 'text', value: ps.show, placeholder: 'all, none, or e.g. 1-10', className: 'num', autocomplete: 'off', spellcheck: false }), 'show', pi);
+      sh.setAttribute('aria-label', 'Individual sweeps to show');
+      const sfb = el('div', { className: 'fb' }); sfb.id = `fbs-${pi}`;
+      d.append(sh, sfb); sweepFeedback(sfb, ps.show, n, 'show');
+      d.append(el('div', { className: 'row' }, el('label', {}, chk('greyWhileAvg', ps.greyWhileAvg), el('span', { textContent: 'Grey individual sweeps while averaging' }))));
+      const kl = el('label', { title: ', first sweep · . last sweep · Tab next sweep (Shift-Tab back) · Space add the next sweep (Shift-Space remove it) · Enter all sweeps' }, chk('keysOn', keysOn), el('span', { textContent: 'Sweep keys (, . Tab Space Enter)' }));
+      d.append(el('div', { className: 'row' }, kl));
+      const det = el('details', { className: 'cols', open: !!ps.colorsOpen }, el('summary', { textContent: 'Individual sweep colours' }));
+      det.dataset.p = pi; det.addEventListener('toggle', () => { ps.colorsOpen = det.open; });
+      const cl = el('div', { className: 'cl' });
+      p.traces.forEach((t, ti) => cl.append(el('label', {}, el('span', { textContent: t.label }), col(ps.traces[ti].color, 'color', { t: ti }, t.label + ' colour'))));
+      det.append(cl); d.append(det);
+    }
+    d.append(el('div', { className: 'row' }, el('label', {}, chk('auto', ps.auto), el('span', { textContent: 'Fit Y to the data in view' }))));
+    const num = (k, v) => { const i = tagged(el('input', { type: 'number', step: 'any', className: 'num', value: v, disabled: ps.auto }), k, pi); i.setAttribute('aria-label', (k === 'ymin' ? 'Y minimum ' : 'Y maximum ') + p.units); return i; };
+    d.append(el('div', { className: 'yr' }, el('span', { textContent: 'Y' }), num('ymin', ps.ymin), el('span', { textContent: 'to' }), num('ymax', ps.ymax)));
+    host.append(d);
+  });
+  if (toFocus) toFocus.focus(); // at once, so keys typed straight after a click land in the new box
+  syncCondFields();
+}
+// Typed sweep lists apply as soon as they parse; a bad entry keeps the last good one and says why.
+function applySweepText(e, final) {
+  const t = e.target, f = F(); if (!f || (t.dataset.k !== 'avgExpr' && t.dataset.k !== 'show')) return false;
+  const pi = +t.dataset.p, ps = f.st.panels[pi], n = f.rec.panels[pi].traces.length;
+  const fb = t.dataset.k === 'show' ? $(`fbs-${pi}`) : $(`fb-${pi}-${t.dataset.a}`);
+  const r = C.parseSweeps(t.value, n);
+  if (r.err) {
+    if (final) sweepFeedback(fb, t.value, n, t.dataset.k === 'show' ? 'show' : 'avg');
+    else { fb.classList.remove('bad'); fb.textContent = 'Type sweep numbers or ranges, e.g. 1-10, 14'; }
+    return true;
+  }
+  if (t.dataset.k === 'show') { ps.show = t.value; delete ps.lockY; } else ps.avgs[+t.dataset.a].expr = t.value;
+  sweepFeedback(fb, t.value, n, t.dataset.k === 'show' ? 'show' : 'avg');
+  if (t.dataset.k === 'avgExpr') { const rm = t.parentNode.querySelector('.x2'); if (rm) rm.hidden = ps.avgs.length === 1 && !t.value; }
+  draw(); summary();
+  return true;
+}
+$('panelCtl').addEventListener('input', (e) => {
+  if (applySweepText(e, false)) return;
+  const t = e.target, f = F(); if (!f || t.type !== 'color') return;
+  const ps = f.st.panels[+t.dataset.p];
+  if (t.dataset.k === 'avgColor') ps.avgs[+t.dataset.a].color = t.value; else ps.traces[+t.dataset.t].color = t.value;
+  draw();
+});
+$('panelCtl').addEventListener('change', (e) => {
+  if (applySweepText(e, true)) return;
+  const t = e.target, f = F(); if (!f || !t.dataset.k || t.type === 'color') return;
+  const ps = f.st.panels[+t.dataset.p], k = t.dataset.k;
+  if (k === 'include') { ps.include = t.checked; sizeFig(); rt.ovCache = null; }
+  else if (k === 'greyWhileAvg') ps.greyWhileAvg = t.checked;
+  else if (k === 'keysOn') { keysOn = t.checked; try { localStorage.setItem(KKEY, keysOn ? 'on' : 'off'); } catch (e) {} return; }
+  else if (k === 'auto') {
+    ps.auto = t.checked; delete ps.lockY;
+    if (!ps.auto) { const r = rt.ranges[+t.dataset.p] || [-1, 1], s = C.niceStep(r[1] - r[0], 8); ps.ymin = Math.floor(r[0] / s) * s; ps.ymax = Math.ceil(r[1] / s) * s; }
+    renderPanels();
+  } else if (k === 'ymin' || k === 'ymax') {
+    const v = parseFloat(t.value); if (isFinite(v)) ps[k] = v;
+  }
+  if (ps.ymin !== '' && ps.ymax !== '' && +ps.ymin >= +ps.ymax) { ps.auto = true; renderPanels(); }
+  draw(); summary();
+});
+$('panelCtl').addEventListener('click', (e) => {
+  const t = e.target.closest('button'), f = F(); if (!t || !f || !t.dataset.k) return;
+  const pi = +t.dataset.p, ps = f.st.panels[pi];
+  if (t.dataset.k === 'avgAdd') { ps.avgs.push({ expr: '', color: C.avgColor(ps.avgs.length) }); renderPanels({ p: pi, a: ps.avgs.length - 1 }); }
+  else if (t.dataset.k === 'avgDel') {
+    const ai = +t.dataset.a;
+    if (ps.avgs.length > 1) ps.avgs.splice(ai, 1); else ps.avgs[0].expr = '';
+    renderPanels({ p: pi, a: Math.max(0, ai - 1) });
+  } else return;
+  draw(); summary();
+});
+
+// ---------- sweep keys: , first · . last · Tab next · Space stack the next · Enter all ----------
+// They rewrite "Show individual sweeps" in every multi-sweep channel, so the sidebar always says what is drawn.
+
+function sweepPanels(f) { return f ? f.rec.panels.map((p, i) => i).filter((i) => f.rec.panels[i].traces.length > 1) : []; }
+function setShown(f, idx) {
+  for (const pi of sweepPanels(f)) {
+    const ids = idx.filter((i) => i < f.rec.panels[pi].traces.length);
+    f.st.panels[pi].show = ids.length ? C.compressIdx(ids).replace(/–/g, '-') : 'none';
+  }
+  renderPanels(); draw(); summary();
+}
+function sweepKey(kind, back) {
+  const f = F(), pis = sweepPanels(f); if (!pis.length) return false;
+  for (const pi of pis) { const ps = f.st.panels[pi]; if (ps.auto && !ps.lockY && rt.ranges[pi]) ps.lockY = rt.ranges[pi].slice(); }
+  const n = Math.max(...pis.map((pi) => f.rec.panels[pi].traces.length));
+  const lead = pis.reduce((x, pi) => (f.rec.panels[pi].traces.length === n ? x ?? pi : x), null);
+  const cur = C.parseSweeps(f.st.panels[lead].show, n).idx, fresh = !cur.length || cur.length === n, last = fresh ? -1 : cur[cur.length - 1];
+  if (kind === 'first') setShown(f, [0]);
+  else if (kind === 'all') setShown(f, [...Array(n).keys()]);
+  else if (kind === 'last') setShown(f, [n - 1]);
+  else if (kind === 'step') {
+    if (back) setShown(f, [((cur.length === 1 ? cur[0] : fresh ? n : last) - 1 + n) % n]);
+    else setShown(f, [(last + 1) % n]);
+  } else if (kind === 'stack') {
+    if (back) { if (cur.length > 1 && !fresh) setShown(f, cur.slice(0, -1)); }
+    else if (fresh || last + 1 >= n) setShown(f, [0]); // start the stack again from sweep 1
+    else setShown(f, [...cur, last + 1]);
+  }
+  return true;
+}
+function typingIn(t) {
+  if (!t || !t.tagName) return false;
+  if (t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable) return true;
+  return t.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'color', 'range'].includes(t.type);
+}
+document.addEventListener('keydown', (e) => {
+  if (location.hash === '#analysis') return;
+  if (!keysOn || e.metaKey || e.ctrlKey || e.altKey || typingIn(e.target)) return;
+  const kind = { ',': 'first', '.': 'last', Enter: 'all', Tab: 'step', ' ': 'stack' }[e.key];
+  if (kind && sweepKey(kind, e.shiftKey)) e.preventDefault();
+});
+// A button or tick-box clicked with the mouse lets go of focus, so a later Space steps sweeps instead of pressing it again.
+document.addEventListener('click', (e) => {
+  const t = e.target.closest && e.target.closest('button, input[type=checkbox], summary');
+  if (t && e.detail > 0) setTimeout(() => { if (document.activeElement === t) t.blur(); }, 0);
+});
+
+// ---------- baseline ----------
+function syncBaseline() { const f = F(); const b = f ? f.st.baseline : { on: false, a: '', b: '' }; $('blOn').checked = b.on; $('blA').value = b.a; $('blB').value = b.b; }
+function readBaseline() {
+  const f = F(); if (!f) return;
+  const a = parseFloat($('blA').value), b = parseFloat($('blB').value);
+  f.st.baseline.on = $('blOn').checked && isFinite(a) && isFinite(b) && b > a;
+  if (isFinite(a)) f.st.baseline.a = a; if (isFinite(b)) f.st.baseline.b = b;
+  if ($('blOn').checked && !f.st.baseline.on) status('Set a baseline window whose end is after its start.', true);
+  draw(); summary();
+}
+['blOn', 'blA', 'blB'].forEach((id) => $(id).addEventListener('change', readBaseline));
+$('blView').onclick = () => { const f = F(); if (!f) return; const s = f.st; $('blA').value = +s.t0.toFixed(5); $('blB').value = +(s.t0 + (s.t1 - s.t0) * 0.05).toFixed(5); $('blOn').checked = true; readBaseline(); };
+
+// ---------- view window ----------
+function setView(a, b) {
+  const f = F(); if (!f) return;
+  const [A, B] = f.st.full, dt = f.rec.panels[0].traces[0].dt, minSpan = dt * 20;
+  let s = Math.max(minSpan, Math.min(B - A, b - a));
+  a = Math.max(A, Math.min(a, B - s)); b = a + s;
+  f.st.t0 = a; f.st.t1 = b; f.st.panels.forEach((ps) => delete ps.lockY); syncView(); draw(); summary();
+}
+function syncView() { const f = F(); $('vA').value = f ? +f.st.t0.toFixed(4) : ''; $('vB').value = f ? +f.st.t1.toFixed(4) : ''; }
+['vA', 'vB'].forEach((id) => $(id).addEventListener('change', () => { const a = parseFloat($('vA').value), b = parseFloat($('vB').value); if (isFinite(a) && isFinite(b) && b > a) setView(a, b); else syncView(); }));
+const zoom = (k, at) => { const f = F(); if (!f) return; const { t0, t1 } = f.st; at = at == null ? (t0 + t1) / 2 : at; setView(at - (at - t0) * k, at + (t1 - at) * k); };
+const pan = (fr) => { const f = F(); if (!f) return; const s = f.st.t1 - f.st.t0; setView(f.st.t0 + s * fr, f.st.t1 + s * fr); };
+$('bL').onclick = () => pan(-0.25); $('bR').onclick = () => pan(0.25); $('bIn').onclick = () => zoom(0.5); $('bOut').onclick = () => zoom(2);
+$('bFit').onclick = () => { const f = F(); if (f) setView(...f.st.full); };
+
+// ---------- drawing ----------
+function sizeFig() {
+  const f = F(), np = f ? f.st.panels.filter((p) => p.include).length : 1;
+  const per = innerWidth < 600 ? 150 : 200;
+  fig.style.height = Math.max(340, Math.min(920, 76 + Math.max(1, np) * per)) + 'px';
+}
+function layout() {
+  const W = fig.clientWidth, H = fig.clientHeight, f = F();
+  const l = 66, r = 14, ovT = 8, ovH = 38, top = ovT + ovH + 10, bot = 30, g = 10, lab = 22;
+  const pis = f ? f.rec.panels.map((p, i) => i).filter((i) => f.st.panels[i].include) : [];
+  const ph = pis.length ? (H - top - bot - g * (pis.length - 1)) / pis.length : 0;
+  return { W, H, l, r, pw: W - l - r, ovT, ovH, pis, boxes: pis.map((pi, k) => ({ pi, y0: top + k * (ph + g) + lab, h: ph - lab })) };
+}
+function draw() { cancelAnimationFrame(rt.raf); rt.raf = requestAnimationFrame(paint); }
+function paint() {
+  const dpr = devicePixelRatio || 1, Lx = (rt.layout = layout());
+  const w = Math.round(Lx.W * dpr), h = Math.round(Lx.H * dpr);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#fffdf8'; ctx.fillRect(0, 0, Lx.W, Lx.H);
+  const f = F();
+  if (!f) { ctx.fillStyle = '#7a756c'; ctx.font = '500 16px "IBM Plex Sans", sans-serif'; ctx.textAlign = 'center'; ctx.fillText('Open or drop a .adibin or .axgx file', Lx.W / 2, Lx.H / 2); return; }
+  const { st, rec } = f, { t0, t1 } = st, span = t1 - t0, X = (t) => Lx.l + ((t - t0) / span) * Lx.pw;
+  // mm grid like recorder paper
+  ctx.lineWidth = 1;
+  for (let x = Lx.l, k = 0; x <= Lx.l + Lx.pw + 0.5; x += 8, k++) { ctx.strokeStyle = k % 5 ? '#faefea' : '#f3dbd2'; ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, Lx.ovT + Lx.ovH + 10); ctx.lineTo(Math.round(x) + 0.5, Lx.H - 30); ctx.stroke(); }
+  // overview strip
+  overview(f, Lx);
+  // panels
+  const tstep = C.niceStep(span, Math.max(3, Math.round(Lx.pw / 110)));
+  ctx.font = '12px "IBM Plex Sans", sans-serif';
+  Lx.boxes.forEach((bx) => {
+    const p = rec.panels[bx.pi], ps = st.panels[bx.pi], items = C.drawList(rec, st, bx.pi), nb = Math.max(50, Math.round(Lx.pw));
+    const envs = items.map((d) => { const [i0, i1] = C.idxRange(d.tr, t0, t1); return { d, e: C.envelopeFast(d.tr, d.tr.y, i0, i1, nb) }; });
+    let lo, hi;
+    if (ps.auto && ps.lockY) [lo, hi] = ps.lockY;
+    else if (ps.auto) {
+      lo = Infinity; hi = -Infinity;
+      for (const { d, e } of envs) for (let i = 0; i < e.ys.length; i++) { const v = e.ys[i] - d.off; if (v < lo) lo = v; if (v > hi) hi = v; }
+      if (!isFinite(lo)) { lo = -1; hi = 1; } if (hi - lo < 1e-12) { lo -= 1; hi += 1; }
+      const pd = (hi - lo) * 0.05; lo -= pd; hi += pd;
+    } else { lo = +ps.ymin; hi = +ps.ymax; }
+    rt.ranges[bx.pi] = [lo, hi]; bx.lo = lo; bx.hi = hi;
+    const Y = (v) => bx.y0 + bx.h - ((v - lo) / (hi - lo)) * bx.h;
+    const ystep = C.niceStep(hi - lo, Math.max(2, Math.round(bx.h / 45)));
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    for (let v = Math.ceil(lo / ystep) * ystep; v <= hi + ystep * 1e-6; v += ystep) {
+      const y = Math.round(Y(v)) + 0.5;
+      ctx.strokeStyle = '#f0d3c9'; ctx.beginPath(); ctx.moveTo(Lx.l, y); ctx.lineTo(Lx.l + Lx.pw, y); ctx.stroke();
+      ctx.fillStyle = '#5f5b54'; ctx.fillText(C.fmtTick(v, ystep), Lx.l - 8, y);
+    }
+    ctx.save(); ctx.beginPath(); ctx.rect(Lx.l, bx.y0, Lx.pw, bx.h); ctx.clip();
+    for (const { d, e } of envs) {
+      ctx.strokeStyle = d.color; ctx.lineWidth = d.avg ? 1.8 : 1.1; ctx.lineJoin = 'round'; ctx.beginPath();
+      for (let i = 0; i < e.xs.length; i++) { const x = X(d.tr.t0 + e.xs[i] * d.tr.dt), y = Y(e.ys[i] - d.off); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+      ctx.stroke();
+    }
+    drawMarks(f, bx, X, Y, Lx);
+    ctx.restore();
+    {
+      const sb = C.scaleBar(p.units, lo, hi, span, opts), xpx = (sb.t / span) * Lx.pw, ypx = (sb.y / (hi - lo)) * bx.h;
+      const last = bx === Lx.boxes[Lx.boxes.length - 1];
+      ctx.font = '500 12px "IBM Plex Sans", sans-serif';
+      const xc = Lx.l + Lx.pw - ctx.measureText(sb.yLabel).width - 10, yc = bx.y0 + bx.h - 20;
+      ctx.strokeStyle = '#191919'; ctx.lineWidth = 2; ctx.lineCap = 'square'; ctx.beginPath();
+      ctx.moveTo(xc, yc); ctx.lineTo(xc, yc - ypx); if (last) { ctx.moveTo(xc - xpx, yc); ctx.lineTo(xc, yc); }
+      ctx.stroke(); ctx.lineCap = 'butt'; ctx.lineWidth = 1;
+      ctx.fillStyle = '#191919'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillText(sb.yLabel, xc + 5, yc - ypx / 2);
+      if (last) { ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.fillText(sb.tLabel, xc - xpx / 2, yc + 3); }
+      if (bx === Lx.boxes[0]) {
+        const why = [sb.tAuto ? `${opts.barMs} ms doesn’t suit a ${C.fmtDur(span)} view` : '', sb.yAuto ? `${opts.barPA} pA doesn’t suit this channel’s range` : ''].filter(Boolean);
+        const txt = `Scale bar in every export: ${sb.tLabel} × ${sb.yLabel}` + (why.length ? ` — ${why.join(', and ')}, so it uses a round value instead.` : '.');
+        if ($('sbNote').textContent !== txt) $('sbNote').textContent = txt;
+      }
+      ctx.font = '12px "IBM Plex Sans", sans-serif';
+    }
+    ctx.strokeStyle = '#191919'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(Lx.l - 0.5, bx.y0); ctx.lineTo(Lx.l - 0.5, bx.y0 + bx.h); ctx.stroke();
+    let swTag = '';
+    if (p.traces.length > 1) { const n = p.traces.length, s = C.parseSweeps(ps.show, n); swTag = s.idx.length === n ? ` · all ${n} sweeps` : s.idx.length ? ` · sweep${s.idx.length > 1 ? 's' : ''} ${s.text} of ${n}` : ' · no individual sweeps'; }
+    const tag = p.label + (p.units ? ' (' + p.units + ')' : '') + swTag + (st.baseline.on ? ' · baseline-subtracted' : '') + (ps.auto && ps.lockY ? ' · scale held (double-click to refit)' : '');
+    ctx.font = '600 12px "IBM Plex Sans", sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    ctx.fillStyle = '#fffdf8'; ctx.fillRect(Lx.l, bx.y0 - 22, Lx.pw, 20);
+    ctx.fillStyle = '#191919'; ctx.fillText(tag, Lx.l, bx.y0 - 18); ctx.font = '12px "IBM Plex Sans", sans-serif';
+  });
+  // time axis
+  const yb = Lx.H - 30;
+  ctx.strokeStyle = '#191919'; ctx.beginPath(); ctx.moveTo(Lx.l, yb + 0.5); ctx.lineTo(Lx.l + Lx.pw, yb + 0.5); ctx.stroke();
+  ctx.fillStyle = '#5f5b54'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (let v = Math.ceil(t0 / tstep) * tstep; v <= t1 + tstep * 1e-6; v += tstep) { const x = Math.round(X(v)) + 0.5; ctx.beginPath(); ctx.moveTo(x, yb); ctx.lineTo(x, yb + 4); ctx.stroke(); ctx.fillText(C.fmtTick(v, tstep), x, yb + 7); }
+  ctx.textAlign = 'right'; ctx.fillText('s', Lx.l - 24, yb + 7);
+  // selection and crosshair
+  if (rt.sel) { const a = Math.min(rt.sel.x0, rt.sel.x1), b = Math.max(rt.sel.x0, rt.sel.x1); ctx.fillStyle = 'rgba(200,65,43,.12)'; ctx.fillRect(a, Lx.ovT + Lx.ovH + 10, b - a, yb - Lx.ovT - Lx.ovH - 10); ctx.strokeStyle = '#c8412b'; ctx.strokeRect(a + 0.5, Lx.ovT + Lx.ovH + 10.5, b - a, yb - Lx.ovT - Lx.ovH - 11); }
+  if (rt.hover && !rt.sel) { const x = Math.round(rt.hover.x) + 0.5; ctx.strokeStyle = 'rgba(25,25,25,.45)'; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(x, Lx.ovT + Lx.ovH + 10); ctx.lineTo(x, yb); ctx.stroke(); ctx.setLineDash([]); }
+}
+// Measurement marks: baseline band, window edges, peak dots, dashed fits, t50 rings, charge area (first row).
+function drawMarks(f, bx, X, Y, Lx) {
+  const mr = f.mres, st = f.st;
+  if (!mopts.marks) return;
+  if (mopts.tab === 'cur') { drawCurMarks(f, bx, X, Y, Lx); return; }
+  if (!mr || mr.pi !== bx.pi || mr.sig !== measSig(f)) return;
+  const xs = (t) => Math.max(Lx.l - 2, Math.min(Lx.l + Lx.pw + 2, X(t))), tAtX = (x) => st.t0 + ((x - Lx.l) / Lx.pw) * (st.t1 - st.t0);
+  ctx.fillStyle = 'rgba(25,25,25,.07)'; ctx.fillRect(xs(mr.bA), bx.y0, xs(mr.bB) - xs(mr.bA), bx.h);
+  ctx.strokeStyle = '#c8412b'; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+  for (const t of [mr.a, mr.b]) { const x = Math.round(X(t)) + 0.5; ctx.beginPath(); ctx.moveTo(x, bx.y0); ctx.lineTo(x, bx.y0 + bx.h); ctx.stroke(); }
+  ctx.setLineDash([]);
+  mr.rows.slice(0, 8).forEach((r, k) => {
+    const ev = r.ev; if (!ev) return;
+    const off = st.baseline.on ? ev.base : 0, Yz = (z) => Y(ev.base + z - off), tr = ev.tr;
+    if (k === 0 && r.q) {
+      const x0 = Math.max(Lx.l, X(ev.tp)), x1 = Math.min(Lx.l + Lx.pw, X(ev.tp + r.q.span));
+      if (x1 > x0) {
+        ctx.fillStyle = 'rgba(200,65,43,.14)'; ctx.beginPath(); ctx.moveTo(x0, Yz(0));
+        for (let x = x0; x <= x1; x += 1) { const j = Math.round((tAtX(x) - tr.t0) / tr.dt); if (j >= 0 && j < tr.y.length) ctx.lineTo(x, Y(tr.y[j] - off)); }
+        ctx.lineTo(x1, Yz(0)); ctx.closePath(); ctx.fill();
+      }
+    }
+    if (r.fit) {
+      ctx.strokeStyle = '#c8412b'; ctx.lineWidth = 1.6; ctx.setLineDash([6, 3]); ctx.beginPath();
+      const x0 = Math.max(Lx.l, X(ev.tp)), x1 = Math.min(Lx.l + Lx.pw, X(r.fit.fitEnd));
+      for (let x = x0, first = true; x <= x1; x += 1.5, first = false) { const y = Yz(r.fit.curve(tAtX(x) - ev.tp)); first ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+    const dot = (x, y, fill) => { ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.fillStyle = fill; ctx.fill(); ctx.lineWidth = 1.5; ctx.strokeStyle = '#fffdf8'; ctx.stroke(); };
+    dot(X(ev.tp), Yz(ev.peak), r.color === '#b5b5b5' ? '#5f5b54' : r.color);
+    if (r.t50 != null) { ctx.beginPath(); ctx.arc(X(ev.tp + r.t50), Yz(ev.peak / 2), 4.5, 0, 7); ctx.lineWidth = 1.8; ctx.strokeStyle = '#c8412b'; ctx.stroke(); }
+  });
+}
+function overview(f, Lx) {
+  const { st, rec } = f, [A, B] = st.full, pi = Lx.pis[0];
+  const y0 = Lx.ovT, h = Lx.ovH, X = (t) => Lx.l + ((t - A) / (B - A)) * Lx.pw;
+  ctx.fillStyle = '#f7f1e6'; ctx.fillRect(Lx.l, y0, Lx.pw, h);
+  if (pi != null) {
+    const key = cur + ':' + pi + ':' + Math.round(Lx.pw);
+    if (!rt.ovCache || rt.ovCache.key !== key) {
+      const tr = rec.panels[pi].traces[0], nb = Math.max(50, Math.round(Lx.pw));
+      const e = C.envelopeFast(tr, tr.y, 0, tr.y.length, nb);
+      let lo = Infinity, hi = -Infinity; for (const v of e.ys) { if (v < lo) lo = v; if (v > hi) hi = v; }
+      rt.ovCache = { key, tr, e, lo, hi: hi > lo ? hi : lo + 1 };
+    }
+    const o = rt.ovCache; ctx.strokeStyle = '#8d877c'; ctx.lineWidth = 1; ctx.beginPath();
+    for (let i = 0; i < o.e.xs.length; i++) { const x = X(o.tr.t0 + o.e.xs[i] * o.tr.dt), y = y0 + h - 3 - ((o.e.ys[i] - o.lo) / (o.hi - o.lo)) * (h - 6); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+    ctx.stroke();
+  }
+  const a = X(st.t0), b = X(st.t1);
+  ctx.fillStyle = 'rgba(200,65,43,.13)'; ctx.fillRect(a, y0, Math.max(2, b - a), h);
+  ctx.strokeStyle = '#c8412b'; ctx.lineWidth = 1.5; ctx.strokeRect(a, y0 + 0.75, Math.max(2, b - a), h - 1.5);
+}
+
+// ---------- pointer, wheel and keys ----------
+function hit(ev) {
+  const r = fig.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top, Lx = rt.layout;
+  return { x, y, inOv: Lx && y < Lx.ovT + Lx.ovH + 4, inPlot: Lx && x >= Lx.l && x <= Lx.l + Lx.pw };
+}
+const tAt = (x) => { const f = F(), Lx = rt.layout; return f.st.t0 + ((x - Lx.l) / Lx.pw) * (f.st.t1 - f.st.t0); };
+const ovAt = (x) => { const f = F(), Lx = rt.layout, [A, B] = f.st.full; return A + ((x - Lx.l) / Lx.pw) * (B - A); };
+fig.addEventListener('pointerdown', (ev) => {
+  const f = F(); if (!f || ev.button !== 0) return;
+  const h = hit(ev); fig.setPointerCapture(ev.pointerId);
+  if (h.inOv) { const s = f.st.t1 - f.st.t0, t = ovAt(h.x), inside = t >= f.st.t0 && t <= f.st.t1; rt.drag = { mode: 'ov', grab: inside ? t - f.st.t0 : s / 2 }; setView(t - rt.drag.grab, t - rt.drag.grab + s); }
+  else if (h.inPlot) rt.sel = { x0: h.x, x1: h.x };
+});
+fig.addEventListener('pointermove', (ev) => {
+  const f = F(); if (!f) return; const h = hit(ev), Lx = rt.layout;
+  if (rt.drag) { const s = f.st.t1 - f.st.t0, t = ovAt(h.x) - rt.drag.grab; setView(t, t + s); return; }
+  if (rt.sel) { rt.sel.x1 = Math.max(Lx.l, Math.min(Lx.l + Lx.pw, h.x)); draw(); return; }
+  fig.style.cursor = h.inOv ? 'grab' : 'crosshair';
+  if (h.inPlot && !h.inOv) { rt.hover = { x: h.x, y: h.y }; readout(h); } else { rt.hover = null; $('readout').innerHTML = '&nbsp;'; }
+  draw();
+});
+const endPtr = () => {
+  if (rt.sel) { const a = Math.min(rt.sel.x0, rt.sel.x1), b = Math.max(rt.sel.x0, rt.sel.x1); rt.sel = null; if (b - a > 4) setView(tAt(a), tAt(b)); else draw(); }
+  rt.drag = null;
+};
+fig.addEventListener('pointerup', endPtr); fig.addEventListener('pointercancel', endPtr);
+fig.addEventListener('pointerleave', () => { if (!rt.sel) { rt.hover = null; $('readout').innerHTML = '&nbsp;'; draw(); } });
+fig.addEventListener('dblclick', () => $('bFit').click());
+fig.addEventListener('wheel', (ev) => {
+  const f = F(); if (!f) return;
+  const h = hit(ev), dx = ev.deltaX, dy = ev.deltaY, unit = ev.deltaMode === 1 ? 16 : 1;
+  if (ev.ctrlKey) { ev.preventDefault(); zoom(Math.exp(dy * unit * 0.01), h.inPlot ? tAt(h.x) : null); } // trackpad pinch
+  else if (ev.shiftKey || Math.abs(dx) > Math.abs(dy)) { ev.preventDefault(); pan(((ev.shiftKey && !dx ? dy : dx) * unit) / rt.layout.pw); }
+  // plain up/down scrolling is left alone, so the page scrolls
+}, { passive: false });
+// Scrolling over a number box never changes its value: the box lets go of focus first.
+document.addEventListener('wheel', (e) => { const t = e.target; if (t && t.type === 'number' && t === document.activeElement) t.blur(); }, { passive: true });
+fig.addEventListener('keydown', (ev) => {
+  const k = ev.key, act = { ArrowLeft: () => pan(-0.2), ArrowRight: () => pan(0.2), '+': () => zoom(0.5), '=': () => zoom(0.5), '-': () => zoom(2), '0': () => $('bFit').click() }[k];
+  if (act) { ev.preventDefault(); act(); }
+});
+function readout(h) {
+  const f = F(), Lx = rt.layout, t = tAt(h.x), bx = Lx.boxes.find((b) => h.y >= b.y0 && h.y <= b.y0 + b.h) || Lx.boxes[0];
+  if (!bx) return;
+  const p = f.rec.panels[bx.pi], parts = ['t = ' + (+t.toFixed(t < 100 ? 5 : 3)) + ' s'];
+  const all = C.drawList(f.rec, f.st, bx.pi), avgs = all.filter((d) => d.idx == null && p.traces.length > 1);
+  const items = avgs.length ? avgs : all.slice(0, 6); // with averages up, read those rather than every sweep
+  for (const d of items) { const j = Math.round((t - d.tr.t0) / d.tr.dt); if (j >= 0 && j < d.tr.y.length) parts.push((p.traces.length > 1 ? d.label.replace(/ \(n = \d+\)$/, '') + ': ' : p.label + ': ') + (+(d.tr.y[j] - d.off).toPrecision(5)) + ' ' + p.units); }
+  if (!avgs.length && all.length > 6) parts.push('…');
+  $('readout').textContent = parts.join('   ·   ');
+}
+
+// ---------- decay measurements ----------
+const MKEY = 'ete.meas.v1';
+const mopts = { pol: 'auto', qMs: 100, avgOnly: true, marks: true, tab: 'cur' };
+try { Object.assign(mopts, JSON.parse(localStorage.getItem(MKEY) || '{}')); } catch (e) {}
+const saveM = () => { try { localStorage.setItem(MKEY, JSON.stringify(mopts)); } catch (e) {} };
+$('mPol').value = mopts.pol; $('mQ').value = mopts.qMs; $('mAvgOnly').checked = mopts.avgOnly; $('mMarks').checked = mopts.marks;
+function mstatus(msg, bad) { const s = $('mStatus'); s.textContent = msg; s.style.color = bad ? 'var(--red)' : ''; }
+function measState(f) {
+  if (!f.st.meas) { const i = f.rec.panels.findIndex((p) => /A$/.test(p.units)); f.st.meas = { a: '', b: '', pi: i < 0 ? 0 : i }; }
+  return f.st.meas;
+}
+function measItems(f) {
+  const m = measState(f), p = f.rec.panels[m.pi];
+  const items = C.drawList(f.rec, f.st, m.pi), avgs = items.filter((d) => d.idx == null && p.traces.length > 1);
+  return mopts.avgOnly && avgs.length ? avgs : items;
+}
+function measSig(f) {
+  const m = measState(f), bl = f.st.baseline;
+  return JSON.stringify([m.pi, m.a, m.b, mopts.pol, bl.a, bl.b, measItems(f).map((d) => d.id)]);
+}
+function renderMeasCtl() {
+  const f = F(), sel = $('mCh'); sel.textContent = '';
+  if (f) {
+    const m = measState(f);
+    f.rec.panels.forEach((p, i) => sel.append(el('option', { value: String(i), textContent: p.label + (p.units ? ` (${p.units})` : '') })));
+    sel.value = String(m.pi); $('mChWrap').hidden = f.rec.panels.length < 2;
+    $('mA').value = m.a; $('mB').value = m.b;
+    const c = curState(f); $('cA1').value = c.a1; $('cB1').value = c.b1; $('cA2').value = c.a2; $('cB2').value = c.b2;
+  }
+  mstatus(''); cstatus(''); renderResults(); renderConds(); setTab(mopts.tab);
+}
+function readMeasWindow(f) {
+  const m = measState(f);
+  let a = parseFloat($('mA').value), b = parseFloat($('mB').value);
+  if (!isFinite(a) || !isFinite(b)) { a = +f.st.t0.toFixed(5); b = +f.st.t1.toFixed(5); $('mA').value = a; $('mB').value = b; }
+  if (!(b > a)) { mstatus('Set a measurement window whose end is after its start.', true); return false; }
+  m.a = a; m.b = b; return true;
+}
+function measure(kind) {
+  const f = F(); if (!f || !readMeasWindow(f)) return;
+  const m = measState(f), bl = f.st.baseline, items = measItems(f);
+  if (!f.rec.panels[m.pi].traces.length || !items.length) { mstatus('Nothing is drawn in this channel — check “Show individual sweeps” or the averages.', true); return; }
+  const sig = measSig(f);
+  if (!f.mres || f.mres.sig !== sig) f.mres = { sig, pi: m.pi, a: m.a, b: m.b, bA: bl.a, bB: bl.b, pol: mopts.pol, units: f.rec.panels[m.pi].units, done: {}, rows: items.map((d) => ({ label: d.label, color: d.color, d })) };
+  const mr = f.mres;
+  for (const r of mr.rows) {
+    if (r.err) continue;
+    try {
+      if (!r.ev) r.ev = C.prepEvent(r.d.tr, { a: m.a, b: m.b, bA: bl.a, bB: bl.b, pol: mopts.pol });
+      if (kind === 'tw') r.fit = C.fitBiexp(r.ev);
+      else if (kind === 'q') r.q = C.chargeRatio(r.ev, mopts.qMs);
+      else { r.t50 = C.t50Of(r.ev); r.t50done = true; }
+    } catch (e) { r.err = (e && e.message) || String(e); }
+  }
+  mr.done[kind] = true; if (kind === 'q') mr.qMs = mopts.qMs;
+  mstatus(''); renderResults(); draw();
+}
+function resultCols(mr) {
+  const ms = (s) => (s == null || !isFinite(s) ? '' : s * 1000);
+  const cols = [{ h: 'Trace' }, { h: `Peak (${mr.units})`, v: (r) => r.ev.peak, p: 5 }];
+  if (mr.done.tw) cols.push({ h: 'τw (ms)', v: (r) => (r.fit ? ms(r.fit.tw) : ''), d: 2, k: true },
+    { h: 'τfast (ms)', v: (r) => (!r.fit ? '' : r.fit.mono ? '—' : ms(r.fit.tf)), d: 2 }, { h: 'τslow (ms)', v: (r) => (!r.fit ? '' : r.fit.mono ? '—' : ms(r.fit.ts)), d: 2 },
+    { h: 'Fast (%)', v: (r) => (!r.fit ? '' : r.fit.mono ? '—' : r.fit.pctFast), d: 1 }, { h: 'Fit R²', v: (r) => (r.fit ? r.fit.r2 : ''), d: 4 });
+  if (mr.done.q) cols.push({ h: `Q (${C.chargeUnit(mr.units)}) over ${mr.qMs} ms`, v: (r) => (r.q ? r.q.Q : ''), p: 4 }, { h: 'Q/peak (ms)', v: (r) => (r.q ? ms(r.q.ratio) : ''), d: 2, k: true });
+  if (mr.done.t50) cols.push({ h: 't₅₀ (ms)', v: (r) => (!r.t50done ? '' : r.t50 == null ? 'not reached' : ms(r.t50)), d: 2, k: true });
+  return cols;
+}
+const fmtC = (c, v, extra) => (typeof v !== 'number' ? v : c.p ? String(+v.toPrecision(c.p + (extra || 0))) : v.toFixed(c.d + (extra || 0)));
+function methodText(mr) {
+  const dir = { auto: 'largest deflection', neg: 'most negative point', pos: 'most positive point' }[mr.pol];
+  return `Baseline = mean of ${mr.bA}–${mr.bB} s (Baseline box, top left). Peak = ${dir} between ${mr.a} and ${mr.b} s, on a 0.3 ms running mean.` +
+    (mr.done.tw ? ` τw = (A_f·τ_f + A_s·τ_s)/(A_f + A_s), from a biexponential fit from the peak to ${mr.b} s.` : '') +
+    (mr.done.q ? ` Q = area under the trace for ${mr.qMs} ms after the peak; Q/peak = Q ÷ peak.` : '') +
+    (mr.done.t50 ? ' t₅₀ = time from the peak until the trace first falls to 50% of the peak.' : '');
+}
+function renderResults() {
+  const f = F(), tb = $('mTable'), note = $('mNote'), warn = $('mWarn');
+  tb.textContent = ''; warn.textContent = '';
+  const mr = f && f.mres;
+  $('mCopy').disabled = $('mSave').disabled = $('mSendBtn').disabled = !mr;
+  if (!f) { note.textContent = ''; return; }
+  if (!mr) { note.className = 'mnote'; note.textContent = `Put the window around one event — type it, or zoom to the event and leave it blank — then press a button. The baseline is the mean of ${f.st.baseline.a}–${f.st.baseline.b} s, set in the Baseline box at the top left.`; return; }
+  const stale = mr.sig !== measSig(f);
+  note.className = 'mnote' + (stale ? ' stale' : '');
+  note.textContent = stale ? 'The window, baseline or traces have changed since these numbers were measured — press a button to measure again.' : methodText(mr);
+  tb.classList.toggle('stale', stale);
+  const cols = resultCols(mr);
+  tb.append(el('thead', {}, el('tr', {}, ...cols.map((c) => el('th', { textContent: c.h })))));
+  const body = el('tbody');
+  for (const r of mr.rows) {
+    const sw = el('span', { className: 'sw' }); sw.style.background = r.color;
+    const tr = el('tr', {}, el('td', {}, sw, r.label));
+    if (r.err) tr.append(el('td', { className: 'err', colSpan: cols.length - 1, textContent: r.err }));
+    else cols.slice(1).forEach((c) => tr.append(el('td', { className: c.k ? 'k' : '', textContent: fmtC(c, c.v(r)) })));
+    body.append(tr);
+  }
+  tb.append(body);
+  const msgs = new Map(), add = (w, who) => { if (!msgs.has(w)) msgs.set(w, []); msgs.get(w).push(who); };
+  for (const r of mr.rows) {
+    if (r.ev) r.ev.warn.forEach((w) => add(w, r.label));
+    if (r.fit) r.fit.warn.forEach((w) => add(w, r.label));
+    if (r.q && r.q.short) add(`The recording ends before the ${mr.qMs} ms charge window does, so Q covers less time.`, r.label);
+    if (r.t50done && r.t50 == null) add('The trace doesn’t fall to 50% of the peak before the window end — move the end later.', r.label);
+  }
+  for (const [w, who] of msgs) warn.append(el('li', { textContent: (mr.rows.length < 2 ? '' : who.length === mr.rows.length ? 'All traces: ' : who.join(', ') + ': ') + w }));
+}
+function resultsRows(f, extra) {
+  const mr = f.mres, cols = resultCols(mr);
+  return [['File', ...cols.map((c) => c.h)],
+    ...mr.rows.map((r) => [f.rec.name, r.label, ...cols.slice(1).map((c, i) => (r.err ? (i ? '' : r.err) : String(fmtC(c, c.v(r), extra)).replace('—', '')))]),
+    [], ['Method', methodText(mr)]];
+}
+$('mTw').onclick = () => measure('tw'); $('mQr').onclick = () => measure('q'); $('mT50').onclick = () => measure('t50');
+$('mView').onclick = () => { const f = F(); if (!f) return; $('mA').value = ''; $('mB').value = ''; readMeasWindow(f); renderResults(); draw(); };
+['mA', 'mB'].forEach((id) => $(id).addEventListener('change', () => { const f = F(); if (!f) return; const m = measState(f), v = parseFloat($(id).value); m[id === 'mA' ? 'a' : 'b'] = isFinite(v) ? v : ''; renderResults(); draw(); }));
+$('mCh').addEventListener('change', () => { const f = F(); if (!f) return; measState(f).pi = +$('mCh').value; renderResults(); renderConds(); draw(); });
+$('mPol').addEventListener('change', () => { mopts.pol = $('mPol').value; saveM(); renderResults(); renderCurrent(); draw(); });
+$('mQ').addEventListener('change', () => {
+  const v = parseFloat($('mQ').value); if (v > 0) { mopts.qMs = v; saveM(); } else $('mQ').value = mopts.qMs;
+  const f = F(); if (f && f.mres && f.mres.done.q && f.mres.qMs !== mopts.qMs) mstatus('Press Q / peak again to use the new charge window.');
+});
+$('mAvgOnly').addEventListener('change', () => { mopts.avgOnly = $('mAvgOnly').checked; saveM(); renderResults(); draw(); });
+$('mMarks').addEventListener('change', () => { mopts.marks = $('mMarks').checked; saveM(); draw(); });
+$('mCopy').onclick = async () => {
+  const f = F(); if (!f || !f.mres) return;
+  try { await navigator.clipboard.writeText(resultsRows(f, 0).map((r) => r.join('\t')).join('\n')); mstatus('Copied — paste into Excel, Prism or Sheets.'); }
+  catch (e) { mstatus('Copy was blocked here — use Save CSV.', true); }
+};
+$('mSave').onclick = async () => {
+  const f = F(); if (!f || !f.mres) return;
+  if (!dl) { mstatus('Saving isn’t available in this view — use Copy table.', true); return; }
+  const q = (s) => (/[",\n]/.test(String(s)) ? '"' + String(s).replace(/"/g, '""') + '"' : String(s));
+  const csv = resultsRows(f, 2).map((r) => r.map(q).join(',')).join('\n') + '\n', name = fileBase(f) + '_decay.csv';
+  try { await dl.save({ filename: name, data: new Blob([csv], { type: 'text/csv' }) }); mstatus('Saved ' + name + '.'); }
+  catch (e) { mstatus(e && e.code === 'declined' ? 'Save cancelled.' : 'Couldn’t save that file.', !(e && e.code === 'declined')); }
+};
+
+// ---------- current analysis: Baseline / Drug 1 / Drug 2 ----------
+// Each condition is a named average in the chosen channel, so it is drawn, exported and decay-measurable like any average.
+const ROLES = [
+  { role: 'bl', tag: 'BL', name: 'Baseline', color: C.INK, ph: 'e.g. 1-10' },
+  { role: 'd1', tag: 'Drug 1', name: 'Drug 1', color: C.SLOTS[0], ph: 'e.g. 21-30' },
+  { role: 'd2', tag: 'Drug 2', name: 'Drug 2', color: C.SLOTS[1], ph: 'e.g. 41-50' }];
+function cstatus(msg, bad) { const s = $('cStatus'); s.textContent = msg; s.style.color = bad ? 'var(--red)' : ''; return false; }
+function condPanel(f) { const m = measState(f); return { pi: m.pi, p: f.rec.panels[m.pi], ps: f.st.panels[m.pi] }; }
+const condRow = (ps, role) => ps.avgs.find((x) => x.role === role);
+function ensureCond(ps, R) {
+  let row = condRow(ps, R.role);
+  if (!row) {
+    row = { expr: '', color: R.color, name: R.name, role: R.role };
+    ps.avgs = [...ps.avgs.filter((x) => x.role || x.expr), row]; // an empty unnamed row gives way
+  }
+  ps.avgs = [...ROLES.map((Q) => condRow(ps, Q.role)).filter(Boolean), ...ps.avgs.filter((x) => !x.role)];
+  return row;
+}
+function renderConds() {
+  const host = $('conds'), f = F();
+  host.querySelectorAll('.crow').forEach((e) => e.remove());
+  if (!f) return;
+  const { p, ps } = condPanel(f), n = p.traces.length, off = n < 2;
+  for (const R of ROLES) {
+    const row = condRow(ps, R.role);
+    const nm = el('input', { type: 'text', value: row ? row.name : R.name, placeholder: R.name, disabled: off, autocomplete: 'off', className: 'crow' }); nm.dataset.role = R.role; nm.dataset.c = 'name'; nm.setAttribute('aria-label', R.tag + ' label');
+    const sw = el('input', { type: 'text', value: row ? row.expr : '', placeholder: R.ph, disabled: off, autocomplete: 'off', spellcheck: false, className: 'crow num sw-in' }); sw.dataset.role = R.role; sw.dataset.c = 'expr'; sw.setAttribute('aria-label', R.tag + ' sweeps');
+    const co = el('input', { type: 'color', value: row ? row.color : R.color, disabled: off, className: 'crow' }); co.dataset.role = R.role; co.dataset.c = 'color'; co.setAttribute('aria-label', R.tag + ' colour');
+    const fb = el('div', { className: 'fb crow' }); fb.id = 'cfb-' + R.role;
+    host.append(el('span', { className: 'tag crow', textContent: R.tag }), nm, sw, co, fb);
+    if (!off) sweepFeedback(fb, row ? row.expr : '', n, 'avg'); else fb.textContent = '';
+  }
+  if (off) $('cfb-bl').textContent = 'This channel has a single trace, so there are no sweeps to group — pick a channel with sweeps.';
+}
+function syncCondFields() {
+  const f = F(); if (!f || !$('conds').querySelector('.crow')) return;
+  const { p, ps } = condPanel(f), n = p.traces.length;
+  for (const R of ROLES) {
+    const row = condRow(ps, R.role), q = (c) => $('conds').querySelector(`input[data-role="${R.role}"][data-c="${c}"]`);
+    const nm = q('name'), sw = q('expr'), co = q('color');
+    if (nm && nm !== document.activeElement) nm.value = row ? row.name : R.name;
+    if (sw && sw !== document.activeElement) { sw.value = row ? row.expr : ''; if (n > 1) sweepFeedback($('cfb-' + R.role), sw.value, n, 'avg'); }
+    if (co) co.value = row ? row.color : R.color;
+  }
+}
+function condInput(e, final) {
+  const t = e.target, f = F(); if (!f || !t.dataset.role) return;
+  const { p, ps } = condPanel(f), n = p.traces.length, R = ROLES.find((x) => x.role === t.dataset.role);
+  if (t.dataset.c === 'expr') {
+    const r = C.parseSweeps(t.value, n), fb = $('cfb-' + R.role);
+    if (r.err) { if (final) sweepFeedback(fb, t.value, n, 'avg'); else { fb.classList.remove('bad'); fb.textContent = 'Type sweep numbers or ranges, e.g. 1-10'; } return; }
+    ensureCond(ps, R).expr = t.value; sweepFeedback(fb, t.value, n, 'avg');
+  } else if (t.dataset.c === 'name') ensureCond(ps, R).name = t.value.trim() || R.name;
+  else if (t.dataset.c === 'color') ensureCond(ps, R).color = t.value;
+  renderPanels(); draw(); summary();
+}
+$('conds').addEventListener('input', (e) => condInput(e, false));
+$('conds').addEventListener('change', (e) => condInput(e, true));
+
+function curState(f) { if (!f.st.cur) f.st.cur = { a1: '', b1: '', a2: '', b2: '' }; return f.st.cur; }
+function readCurWindows(f) {
+  const c = curState(f), v = (id) => parseFloat($(id).value);
+  let a1 = v('cA1'), b1 = v('cB1');
+  if (!isFinite(a1) || !isFinite(b1)) { a1 = +f.st.t0.toFixed(5); b1 = +f.st.t1.toFixed(5); $('cA1').value = a1; $('cB1').value = b1; }
+  if (!(b1 > a1)) return cstatus('Set a pulse 1 window whose end is after its start.', true);
+  const a2 = v('cA2'), b2 = v('cB2'), has2 = isFinite(a2) && isFinite(b2);
+  if (has2 && !(b2 > a2)) return cstatus('Set a pulse 2 window whose end is after its start, or leave both pulse 2 boxes blank.', true);
+  Object.assign(c, { a1, b1, a2: has2 ? a2 : '', b2: has2 ? b2 : '' });
+  return true;
+}
+function curSig(f) {
+  const { pi, ps } = condPanel(f), c = curState(f), bl = f.st.baseline;
+  return JSON.stringify([pi, c.a1, c.b1, c.a2, c.b2, mopts.pol, bl.a, bl.b, ROLES.map((R) => { const x = condRow(ps, R.role); return x ? [x.expr, x.name] : null; })]);
+}
+function analyzeCurrent() {
+  const f = F(); if (!f) return;
+  const { pi, p, ps } = condPanel(f), n = p.traces.length, bl = f.st.baseline;
+  if (n < 2) return cstatus('This channel has a single trace — pick a channel with sweeps.', true);
+  if (!C.canAverage(p)) return cstatus('These sweeps differ in timing, so they can’t be averaged.', true);
+  if (!readCurWindows(f)) return;
+  const c = curState(f);
+  const conds = ROLES.map((R) => ({ R, a: condRow(ps, R.role) })).filter((x) => x.a).map((x) => ({ ...x, s: C.parseSweeps(x.a.expr, n) })).filter((x) => !x.s.err && x.s.idx.length);
+  if (!conds.length) return cstatus('Type the sweeps for Baseline (and Drug 1 / Drug 2) first.', true);
+  const W1 = { a: c.a1, b: c.b1, bA: bl.a, bB: bl.b }, W2 = c.a2 !== '' ? { a: c.a2, b: c.b2, bA: bl.a, bB: bl.b } : null;
+  let pol = mopts.pol;
+  try {
+    if (pol === 'auto') { // one direction for every sweep, from the average of all analysed sweeps
+      const all = C.averageOf([...new Set(conds.flatMap((x) => x.s.idx))].map((i) => p.traces[i]));
+      pol = C.prepEvent(all, { ...W1, pol: 'auto' }).sign < 0 ? 'neg' : 'pos';
+    }
+  } catch (e) { return cstatus(e.message, true); }
+  const sweeps = p.traces.map((tr, i) => {
+    const o = { i };
+    try { o.p1 = C.prepEvent(tr, { ...W1, pol }).peak; if (W2) o.p2 = C.prepEvent(tr, { ...W2, pol }).peak; } catch (e) { o.err = e.message; }
+    return o;
+  });
+  const rows = conds.map(({ R, a, s }) => {
+    const r = { role: R.role, name: a.name || R.name, color: a.color, text: s.text, n: s.idx.length, idx: s.idx, warn: [] };
+    try {
+      const avg = C.averageOf(s.idx.map((i) => p.traces[i])), e1 = C.prepEvent(avg, { ...W1, pol });
+      Object.assign(r, { peak: e1.peak, tp: e1.tp, base: e1.base }); r.warn.push(...e1.warn);
+      if (W2) { const e2 = C.prepEvent(avg, { ...W2, pol }); Object.assign(r, { peak2: e2.peak, tp2: e2.tp, ppr: e2.peak / e1.peak }); e2.warn.forEach((w) => r.warn.push('Pulse 2: ' + w)); }
+      const pk = s.idx.map((i) => sweeps[i].p1).filter(Number.isFinite);
+      if (pk.length) r.mean = pk.reduce((x, y) => x + y, 0) / pk.length;
+    } catch (e) { r.err = (e && e.message) || String(e); }
+    return r;
+  });
+  const blr = rows.find((r) => r.role === 'bl' && !r.err);
+  if (blr) rows.forEach((r) => { if (!r.err) r.pct = (100 * r.peak) / blr.peak; });
+  f.cres = { sig: curSig(f), pi, rows, sweeps, W1, W2, pol, units: p.units, bA: bl.a, bB: bl.b, n };
+  rt.curKey = null; cstatus(''); renderCurrent(); draw();
+}
+function curCols(cr) {
+  const u = cr.units, cols = [{ h: 'Condition', v: (r) => r.name }, { h: 'Sweeps', v: (r) => r.text }, { h: 'n', v: (r) => r.n, d: 0 }, { h: `Peak of average (${u})`, v: (r) => r.peak, p: 5, k: true }];
+  if (cr.rows.some((r) => r.pct != null)) cols.push({ h: '% of baseline', v: (r) => r.pct ?? '', d: 1, k: true }, { h: '% modulation', v: (r) => (r.pct == null ? '' : 100 - r.pct), d: 1, k: true });
+  cols.push({ h: `Mean of sweep peaks (${u})`, v: (r) => r.mean ?? '', p: 5 });
+  if (cr.W2) cols.push({ h: `Pulse 2 peak (${u})`, v: (r) => r.peak2, p: 5 }, { h: 'PPR (P2/P1)', v: (r) => r.ppr, d: 3, k: true });
+  return cols;
+}
+function curMethod(cr) {
+  const dir = cr.pol === 'neg' ? 'most negative' : 'most positive', w = (W) => `${W.a}–${W.b} s`;
+  return `Baseline = mean of ${cr.bA}–${cr.bB} s (Baseline box, top left). Pulse 1 peak = ${dir} point in ${w(cr.W1)}, on a 0.3 ms running mean${mopts.pol === 'auto' ? ' (direction chosen from the average of all analysed sweeps)' : ''}.` +
+    (cr.W2 ? ` Pulse 2 peak = ${dir} point in ${w(cr.W2)}, from the same baseline; PPR = pulse 2 ÷ pulse 1 of each condition’s average.` : '') +
+    ' % of baseline = each average’s peak ÷ the Baseline average’s peak; % modulation = 100 − % of baseline. Mean of sweep peaks = the average of each sweep’s own pulse 1 peak.';
+}
+function renderCurrent() {
+  const f = F(), key = f ? (f.cres ? f.cres.sig : 'none') + '|' + curSig(f) + '|' + cur + '|' + mopts.tab : 'nofile';
+  if (rt.curKey === key) return;
+  rt.curKey = key;
+  const tb = $('cTable'), note = $('cNote'), warn = $('cWarn');
+  tb.textContent = ''; warn.textContent = '';
+  const cr = f && f.cres;
+  $('cCopy').disabled = $('cSave').disabled = $('cSendBtn').disabled = !cr;
+  if (!f) { note.textContent = ''; drawTC(); return; }
+  if (!cr) { note.className = 'mnote'; note.textContent = 'Type the sweeps for each condition, put the pulse 1 window around the first response (or zoom to it and leave the window blank), then press Analyze currents.'; drawTC(); return; }
+  const stale = cr.sig !== curSig(f);
+  note.className = 'mnote' + (stale ? ' stale' : '');
+  note.textContent = stale ? 'The sweeps, windows or baseline have changed since this analysis — press Analyze currents again.' : curMethod(cr);
+  tb.classList.toggle('stale', stale);
+  const cols = curCols(cr);
+  tb.append(el('thead', {}, el('tr', {}, ...cols.map((c) => el('th', { textContent: c.h })))));
+  const body = el('tbody');
+  for (const r of cr.rows) {
+    const sw = el('span', { className: 'sw' }); sw.style.background = r.color;
+    const tr = el('tr', {}, el('td', {}, sw, r.name));
+    if (r.err) tr.append(el('td', { textContent: r.text }), el('td', { textContent: String(r.n) }), el('td', { className: 'err', colSpan: cols.length - 3, textContent: r.err }));
+    else cols.slice(1).forEach((c) => tr.append(el('td', { className: c.k ? 'k' : '', textContent: fmtC(c, c.v(r)) })));
+    body.append(tr);
+  }
+  tb.append(body);
+  for (const r of cr.rows) r.warn.forEach((w) => warn.append(el('li', { textContent: `${r.name}: ${w}` })));
+  const bad = cr.sweeps.filter((s) => s.err).map((s) => s.i + 1);
+  if (bad.length) warn.append(el('li', { textContent: `No peak found in the pulse window for sweep${bad.length > 1 ? 's' : ''} ${C.compressIdx(bad.map((x) => x - 1))}.` }));
+  drawTC();
+}
+// Peak of every sweep against sweep number, with each condition's sweeps shaded and the Baseline mean dashed.
+function drawTC() {
+  const f = F(), cr = f && f.cres, wrap = $('tcWrap'), svg = $('tc');
+  if (!cr || mopts.tab !== 'cur') { wrap.hidden = true; return; }
+  wrap.hidden = false;
+  const pts = cr.sweeps.filter((s) => Number.isFinite(s.p1));
+  if (!pts.length) { svg.innerHTML = ''; return; }
+  const W = svg.clientWidth || 640, H = svg.clientHeight || 230, l = 62, r = 14, t = 26, b = 36, pw = W - l - r, ph = H - t - b, n = cr.n, step = pw / n;
+  let lo = Math.min(0, ...pts.map((s) => s.p1)), hi = Math.max(0, ...pts.map((s) => s.p1)); const pad = (hi - lo || 1) * 0.08; lo -= pad; hi += pad;
+  const X = (i) => l + (i + 0.5) * step, Y = (v) => t + ((hi - v) / (hi - lo)) * ph, E = C.esc;
+  const ys = C.niceStep(hi - lo, Math.max(2, Math.round(ph / 45))), xs = Math.max(1, Math.round(C.niceStep(n, Math.min(10, n))));
+  const o = [];
+  for (const row of cr.rows) {
+    if (row.err) continue;
+    const runs = []; row.idx.forEach((i) => { const R = runs[runs.length - 1]; if (R && R[1] === i - 1) R[1] = i; else runs.push([i, i]); });
+    runs.forEach(([i0, i1], k) => {
+      o.push(`<rect x="${l + i0 * step}" y="${t}" width="${(i1 - i0 + 1) * step}" height="${ph}" fill="${E(row.color)}" fill-opacity="0.1"/>`);
+      if (!k) o.push(`<text x="${l + i0 * step + 4}" y="${t - 8}" style="fill:var(--ink);font-size:12px;font-weight:600">${E(row.name)}</text>`);
+    });
+  }
+  for (let v = Math.ceil(lo / ys) * ys; v <= hi + ys * 1e-6; v += ys) o.push(`<line x1="${l}" x2="${l + pw}" y1="${Y(v)}" y2="${Y(v)}" style="stroke:var(--line)"/><text x="${l - 8}" y="${Y(v) + 4}" text-anchor="end" style="fill:var(--mute);font-size:12px">${E(C.fmtTick(v, ys))}</text>`);
+  for (let i = xs; i <= n; i += xs) o.push(`<text x="${X(i - 1)}" y="${t + ph + 16}" text-anchor="middle" style="fill:var(--mute);font-size:12px">${i}</text>`);
+  if (xs > 1 || n === 1) o.push(`<text x="${X(0)}" y="${t + ph + 16}" text-anchor="middle" style="fill:var(--mute);font-size:12px">1</text>`);
+  o.push(`<text x="${l + pw / 2}" y="${H - 4}" text-anchor="middle" style="fill:var(--mute);font-size:12px">Sweep</text>`);
+  o.push(`<text transform="translate(14,${t + ph / 2}) rotate(-90)" text-anchor="middle" style="fill:var(--mute);font-size:12px">${E('Pulse 1 peak (' + cr.units + ')')}</text>`);
+  o.push(`<line x1="${l}" x2="${l + pw}" y1="${Y(0)}" y2="${Y(0)}" style="stroke:var(--mute)"/>`);
+  const blr = cr.rows.find((x) => x.role === 'bl' && x.mean != null);
+  if (blr) o.push(`<line x1="${l}" x2="${l + pw}" y1="${Y(blr.mean)}" y2="${Y(blr.mean)}" style="stroke:var(--ink)" stroke-dasharray="5 4"/><text x="${l + pw - 2}" y="${Y(blr.mean) - 5}" text-anchor="end" style="fill:var(--ink);font-size:12px">${E(blr.name)} mean</text>`);
+  for (const s of pts) {
+    const row = cr.rows.find((x) => !x.err && x.idx.includes(s.i)), col = row ? row.color : '#b5b5b5';
+    o.push(`<circle cx="${X(s.i)}" cy="${Y(s.p1)}" r="${n > 150 ? 2.5 : 4}" fill="${E(col)}" style="stroke:var(--card);stroke-width:1.5"><title>${E(`Sweep ${s.i + 1}: ${+s.p1.toPrecision(5)} ${cr.units}${row ? ' · ' + row.name : ''}`)}</title></circle>`);
+  }
+  svg.innerHTML = o.join('');
+}
+const tcRo = new ResizeObserver(() => drawTC()); tcRo.observe($('tc'));
+function drawCurMarks(f, bx, X, Y, Lx) {
+  const cr = f.cres; if (!cr || cr.pi !== bx.pi || cr.sig !== curSig(f)) return;
+  const st = f.st;
+  ctx.fillStyle = 'rgba(25,25,25,.07)'; ctx.fillRect(X(cr.bA), bx.y0, X(cr.bB) - X(cr.bA), bx.h);
+  ctx.strokeStyle = '#c8412b'; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+  for (const W of [cr.W1, cr.W2].filter(Boolean)) for (const t of [W.a, W.b]) { const x = Math.round(X(t)) + 0.5; ctx.beginPath(); ctx.moveTo(x, bx.y0); ctx.lineTo(x, bx.y0 + bx.h); ctx.stroke(); }
+  ctx.setLineDash([]);
+  for (const r of cr.rows) {
+    if (r.err) continue;
+    const off = st.baseline.on ? r.base : 0;
+    for (const [t, v] of [[r.tp, r.peak], [r.tp2, r.peak2]]) {
+      if (t == null) continue;
+      ctx.beginPath(); ctx.arc(X(t), Y(r.base + v - off), 4.5, 0, 7); ctx.fillStyle = r.color; ctx.fill(); ctx.lineWidth = 1.5; ctx.strokeStyle = '#fffdf8'; ctx.stroke();
+    }
+  }
+}
+function curRows(f, extra) {
+  const cr = f.cres, cols = curCols(cr), u = cr.units;
+  const out = [['File', ...cols.map((c) => c.h)], ...cr.rows.map((r) => [f.rec.name, ...cols.map((c, i) => (r.err && i > 2 ? (i === 3 ? r.err : '') : fmtC(c, c.v(r), extra)))])];
+  out.push([], ['Sweep', 'Condition', `Pulse 1 peak (${u})`, ...(cr.W2 ? [`Pulse 2 peak (${u})`, 'PPR (P2/P1)'] : [])]);
+  for (const s of cr.sweeps) {
+    const cond = cr.rows.filter((r) => r.idx.includes(s.i)).map((r) => r.name).join(' + ');
+    out.push([s.i + 1, cond, s.err ? s.err : +s.p1.toPrecision(6), ...(cr.W2 ? (s.err ? ['', ''] : [+s.p2.toPrecision(6), +(s.p2 / s.p1).toPrecision(4)]) : [])]);
+  }
+  out.push([], ['Method', curMethod(cr)]);
+  return out;
+}
+function setTab(t) {
+  mopts.tab = t === 'dec' ? 'dec' : 'cur'; saveM();
+  $('tabCur').setAttribute('aria-selected', String(mopts.tab === 'cur')); $('tabDec').setAttribute('aria-selected', String(mopts.tab === 'dec'));
+  $('paneCur').hidden = mopts.tab !== 'cur'; $('paneDec').hidden = mopts.tab !== 'dec';
+  rt.curKey = null; renderCurrent(); draw();
+}
+$('tabCur').onclick = () => setTab('cur'); $('tabDec').onclick = () => setTab('dec');
+$('cRun').onclick = analyzeCurrent;
+$('cView').onclick = () => { const f = F(); if (!f) return; $('cA1').value = ''; $('cB1').value = ''; readCurWindows(f); renderCurrent(); draw(); };
+['cA1', 'cB1', 'cA2', 'cB2'].forEach((id) => $(id).addEventListener('change', () => {
+  const f = F(); if (!f) return; const c = curState(f), v = parseFloat($(id).value), k = { cA1: 'a1', cB1: 'b1', cA2: 'a2', cB2: 'b2' }[id];
+  c[k] = isFinite(v) ? v : ''; renderCurrent(); draw();
+}));
+$('cCopy').onclick = async () => {
+  const f = F(); if (!f || !f.cres) return;
+  try { await navigator.clipboard.writeText(curRows(f, 0).map((r) => r.join('\t')).join('\n')); cstatus('Copied — paste into Excel, Prism or Sheets.'); }
+  catch (e) { cstatus('Copy was blocked here — use Save CSV.', true); }
+};
+$('cSave').onclick = async () => {
+  const f = F(); if (!f || !f.cres) return;
+  if (!dl) return cstatus('Saving isn’t available in this view — use Copy table.', true);
+  const q = (s) => (/[",\n]/.test(String(s)) ? '"' + String(s).replace(/"/g, '""') + '"' : String(s));
+  const csv = curRows(f, 2).map((r) => r.map(q).join(',')).join('\n') + '\n', name = fileBase(f) + '_currents.csv';
+  try { await dl.save({ filename: name, data: new Blob([csv], { type: 'text/csv' }) }); cstatus('Saved ' + name + '.'); }
+  catch (e) { cstatus(e && e.code === 'declined' ? 'Save cancelled.' : 'Couldn’t save that file.', !(e && e.code === 'declined')); }
+};
+
+// ---------- send results to the Analysis page ----------
+// One row per recording (the file's name), one column per condition; the experiment is picked or made here.
+const SENDKEY = 'ete.send.v1';
+let lastSend = {}; try { lastSend = JSON.parse(localStorage.getItem(SENDKEY) || '{}') || {}; } catch (e) {}
+function sendChoices(kind, f) {
+  if (kind === 'cur') {
+    const cr = f.cres, u = cr.units, ok = cr.rows.filter((r) => !r.err), noBL = (r) => r.role !== 'bl';
+    const L = [
+      ['mod', '% modulation', '%', (r) => (r.pct == null ? null : 100 - r.pct), noBL],
+      ['pct', '% of baseline', '%', (r) => r.pct, noBL],
+      ['peak', 'Peak of average', u, (r) => r.peak],
+      ['mean', 'Mean of sweep peaks', u, (r) => r.mean],
+    ];
+    if (cr.W2) L.push(['ppr', 'PPR (P2/P1)', '', (r) => r.ppr]);
+    return L.filter((c) => !c[0].startsWith('mod') && !c[0].startsWith('pct') || ok.some((r) => r.pct != null))
+      .map(([k, name, unit, get, keep]) => ({ k, name, unit, items: ok.filter(keep || (() => true)).map((r) => ({ group: r.name, color: r.color, v: get(r) })) }));
+  }
+  const mr = f.mres, ms = (x) => (x == null || !isFinite(x) ? null : x * 1000), ok = mr.rows.filter((r) => !r.err && r.ev);
+  const grp = (r) => (r.d.name ? r.d.name : r.label);
+  const L = [];
+  if (mr.done.tw) L.push(['tw', 'Weighted τ', 'ms', (r) => (r.fit ? ms(r.fit.tw) : null)]);
+  if (mr.done.q) L.push(['q', 'Q/peak', 'ms', (r) => (r.q ? ms(r.q.ratio) : null)]);
+  if (mr.done.t50) L.push(['t50', 't₅₀', 'ms', (r) => (r.t50done ? ms(r.t50) : null)]);
+  L.push(['peak', 'Peak', mr.units, (r) => r.ev.peak]);
+  return L.map(([k, name, unit, get]) => ({ k, name, unit, items: ok.map((r) => ({ group: grp(r), color: r.color, v: get(r) })) }));
+}
+function openSend(kind) {
+  const f = F(), box = $(kind === 'cur' ? 'cSend' : 'mSend'), st = kind === 'cur' ? cstatus : mstatus;
+  if (!f || !(kind === 'cur' ? f.cres : f.mres)) return;
+  if (!box.hidden) { box.hidden = true; return; }
+  const an = window.__eteAn;
+  if (!an) { st('The Analysis page didn’t load — reload the page and try again.', true); return; }
+  const choices = sendChoices(kind, f), exps = an.list();
+  box.textContent = '';
+  const vSel = el('select', {}); choices.forEach((c) => vSel.append(el('option', { value: c.k, textContent: c.name + (c.unit ? ` (${c.unit})` : '') })));
+  if (choices.some((c) => c.k === lastSend[kind])) vSel.value = lastSend[kind];
+  const eSel = el('select', {}); eSel.append(el('option', { value: '', textContent: 'New experiment…' }));
+  exps.forEach((x) => eSel.append(el('option', { value: x.id, textContent: x.name })));
+  const pickExp = () => {
+    const c = choices.find((x) => x.k === vSel.value), last = lastSend['exp:' + vSel.value];
+    eSel.value = exps.some((x) => x.id === last) ? last : (exps.find((x) => c && x.measure === c.name) || { id: '' }).id;
+  };
+  pickExp();
+  const nIn = el('input', { type: 'text', placeholder: 'Experiment name' });
+  const nWrap = el('label', {}, 'New experiment name', nIn);
+  const lIn = el('input', { type: 'text', value: f.rec.name.replace(/\.(adibin|axgx|axgd)$/i, '').replace(/^[0-9a-f]{8}-/, '') });
+  const sync = () => { nWrap.hidden = !!eSel.value; const c = choices.find((x) => x.k === vSel.value); if (!nIn.value || nIn.dataset.auto) { nIn.value = c ? c.name : ''; nIn.dataset.auto = '1'; } };
+  nIn.addEventListener('input', () => delete nIn.dataset.auto);
+  vSel.onchange = () => { pickExp(); sync(); }; eSel.onchange = sync; sync();
+  const go = el('button', { className: 'pri', type: 'button', textContent: 'Add' }), cancel = el('button', { type: 'button', textContent: 'Cancel' });
+  const preview = el('p', {});
+  const showPreview = () => { const c = choices.find((x) => x.k === vSel.value), it = c ? c.items.filter((x) => x.v != null && isFinite(x.v)) : []; preview.textContent = it.length ? 'Adds ' + it.map((x) => `${x.group}: ${+x.v.toPrecision(4)}`).join(' · ') : 'No values of this kind to add.'; go.disabled = !it.length; };
+  vSel.addEventListener('change', showPreview); showPreview();
+  cancel.onclick = () => { box.hidden = true; };
+  go.onclick = () => {
+    const c = choices.find((x) => x.k === vSel.value), items = c.items.filter((x) => x.v != null && isFinite(x.v));
+    if (!items.length) return;
+    const r = an.add({ expId: eSel.value || null, newName: nIn.value.trim() || c.name, measure: c.name, unit: c.unit, label: lIn.value, items });
+    lastSend = { ...lastSend, [kind]: c.k, ['exp:' + c.k]: r.id }; try { localStorage.setItem(SENDKEY, JSON.stringify(lastSend)); } catch (e) {}
+    box.hidden = true;
+    st(`${r.updated ? 'Updated' : 'Added'} “${r.row}” in “${r.name}”.`);
+    const link = el('a', { href: '#analysis', textContent: ' Open the Analysis page' }); $(kind === 'cur' ? 'cStatus' : 'mStatus').append(link);
+  };
+  box.append(el('label', {}, 'Value', vSel), el('label', {}, 'Experiment', eSel), nWrap, el('label', {}, 'Recording name (row)', lIn), el('div', { className: 'acts2' }, go, cancel), preview);
+  box.hidden = false;
+}
+$('cSendBtn').onclick = () => openSend('cur');
+$('mSendBtn').onclick = () => openSend('dec');
+
+// ---------- export ----------
+function status(msg, bad) { const s = $('status'); s.textContent = msg; s.className = bad ? 'bad' : ''; }
+function summary() {
+  renderResults(); renderCurrent();
+  const f = F(); if (!f) { status(''); return; }
+  const n = f.st.panels.filter((p) => p.include).length, tr = f.rec.panels[0].traces[0], [i0, i1] = C.idxRange(tr, f.st.t0, f.st.t1), samples = i1 - i0;
+  const pts = opts.detail === 'full' ? samples : Math.min(samples, opts.detail === 'high' ? 20000 : 6000);
+  const big = opts.detail === 'full' && samples > 300000;
+  status(`${n} channel${n === 1 ? '' : 's'} · ${C.fmtDur(f.st.t1 - f.st.t0)} window · up to ${pts.toLocaleString()} points per trace` + (big ? ' — that many points will make Affinity sluggish; Standard keeps every peak.' : ''), big);
+}
+function fileBase(f) {
+  const base = f.rec.name.replace(/\.(adibin|axgx|axgd)$/i, '').replace(/[^\p{L}\p{N} ._-]+/gu, '_');
+  const [A, B] = f.st.full, whole = Math.abs(f.st.t0 - A) < 1e-9 && Math.abs(f.st.t1 - B) < 1e-9;
+  return whole ? base : `${base}_${+f.st.t0.toFixed(3)}-${+f.st.t1.toFixed(3)}s`;
+}
+function makeSvg() { const f = F(); return C.buildSVG(f.rec, f.st, opts); }
+async function save(kind) {
+  const f = F(); if (!f || !dl) return;
+  try {
+    let data, name;
+    if (kind === 'svg') { data = new Blob([makeSvg()], { type: 'image/svg+xml' }); name = fileBase(f) + '.svg'; }
+    else { const r = C.buildCSV(f.rec, f.st, opts); data = new Blob(r.chunks, { type: 'text/csv' }); name = fileBase(f) + '.csv'; }
+    status('Saving ' + name + '…');
+    await dl.save({ filename: name, data });
+    status('Saved ' + name + '.');
+  } catch (e) {
+    const c = e && e.code;
+    if (c === 'declined') status('Save cancelled.');
+    else if (c === 'rate_limited') status('Another save is still open — try again in a moment.', true);
+    else if (c === 'host_unavailable') status('This app can’t save files here. Open the page on a computer, or use Copy SVG.', true);
+    else status((e && e.message) || 'Couldn’t save that file.', true);
+  }
+}
+$('saveSvg').onclick = () => save('svg');
+$('saveCsv').onclick = () => save('csv');
+$('copySvg').onclick = async () => {
+  if (!F()) return;
+  try { await navigator.clipboard.writeText(makeSvg()); status('SVG copied. Paste it into a plain-text file named something.svg, or into any app that accepts SVG.'); }
+  catch (e) { status('Copy was blocked here — use Save SVG instead.', true); }
+};
+
+// ---------- open & drop ----------
+$('openBtn').onclick = () => $('fileIn').click();
+$('fileIn').addEventListener('change', (e) => { openFiles(e.target.files); e.target.value = ''; });
+let dragDepth = 0;
+addEventListener('dragenter', (e) => { if ([...(e.dataTransfer?.types || [])].includes('Files')) { dragDepth++; $('veil').classList.add('on'); } });
+addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('veil').classList.remove('on'); } });
+addEventListener('dragover', (e) => e.preventDefault());
+addEventListener('drop', (e) => { e.preventDefault(); dragDepth = 0; $('veil').classList.remove('on'); if (e.dataTransfer?.files?.length) openFiles(e.dataTransfer.files); });
+const ro = new ResizeObserver(() => { rt.ovCache = null; draw(); }); ro.observe(fig);
+
+// ---------- platform features: saving and the Mac app ----------
+function drawIcon() {
+  const c = document.createElement('canvas'); c.width = c.height = 256; const g = c.getContext('2d');
+  g.fillStyle = '#fffdf8'; g.fillRect(0, 0, 256, 256);
+  g.strokeStyle = '#efcfc4'; g.lineWidth = 2; for (let i = 16; i < 256; i += 32) { g.beginPath(); g.moveTo(i, 0); g.lineTo(i, 256); g.moveTo(0, i); g.lineTo(256, i); g.stroke(); }
+  g.strokeStyle = '#191919'; g.lineWidth = 10; g.lineJoin = g.lineCap = 'round'; g.beginPath();
+  for (let x = 20; x <= 236; x += 2) { const t1 = (x - 82) / 22, t2 = (x - 150) / 26; const y = 92 + (t1 > 0 ? 70 * (Math.exp(-t1) - Math.exp(-t1 * 5)) * 1.5 : 0) + (t2 > 0 ? 110 * (Math.exp(-t2) - Math.exp(-t2 * 5)) * 1.5 : 0); x === 20 ? g.moveTo(x, y) : g.lineTo(x, y); }
+  g.stroke(); g.fillStyle = '#c8412b'; g.fillRect(20, 214, 216, 14);
+  return c.toDataURL('image/png');
+}
+files.push({ rec: sampleRec(), st: null }); files[0].st = C.defaultState(files[0].rec); files[0].st.panels[0].avgs[0].expr = '1-3';
+select(0);
+if (document.fonts) document.fonts.ready.then(draw);
+(async () => {
+  const use = window.claude && window.claude.use;
+  const note = (m) => { $('note').textContent = m; $('note').hidden = false; };
+  if (!use) return; // standalone: saving goes through the browser
+  use('downloads').then((d) => {
+    dl = d;
+    if (!d) { $('saveSvg').hidden = $('saveCsv').hidden = true; note('Saving files isn’t available in this view — use Copy SVG, or open the page in claude.ai.'); }
+    else select(cur);
+  }).catch(() => {});
+  use('desktop').then(async (d) => {
+    if (!d) return;
+    if (d.app) { d.app.dock.setIcon(drawIcon()).catch(() => {}); return; }
+    const b = $('installBtn'), offer = (s) => {
+      if (s === 'opened' || s === 'cancelled') return;
+      const open = s === 'installed' && d.install.open;
+      if (open || s === 'available') { b.hidden = false; b.textContent = open ? 'Open Mac app' : 'Install as Mac app'; b.onclick = () => d.install[open ? 'open' : 'request']().then(offer, () => {}); }
+      else b.hidden = true;
+    };
+    offer(await d.install.state());
+  }).catch(() => {});
+})();
+
+}
+</script>
+<script>
+{
+// ---------- Analysis page: experiments → groups × recordings → graph ----------
+const AC = window.AnCore, $ = (id) => document.getElementById(id);
+const A = { exps: [], sel: null, store: 'loading', coll: null, dirty: new Set(), ver: new Map(), timers: new Map(), busy: new Set(), again: new Set(), dl: window.claude && window.claude.use ? null : window.ETEBrowserDownloads, pendingRender: false };
+const LKEY = 'ete.analysis.v1', SKEY = 'ete.analysis.sel';
+try { A.sel = localStorage.getItem(SKEY); } catch (e) {}
+const el = (tag, props, ...kids) => { const e = document.createElement(tag); Object.assign(e, props || {}); for (const k of kids) if (k != null) e.append(k); return e; };
+const num = (s) => { s = String(s).trim().replace(/[−–]/g, '-'); if (/^[-+]?\d+,\d+$/.test(s)) s = s.replace(',', '.'); const v = Number(s); return s !== '' && isFinite(v) ? v : null; };
+const curExp = () => A.exps.find((x) => x.id === A.sel) || null;
+const fmt = (v, p) => (AC.fin(v) ? String(+v.toPrecision(p || 4)) : '—');
+function storeNote(t) { $('anStore').textContent = t; }
+
+// ---------- storage: the viewer's private space in the page's database, else this browser ----------
+function readLocal() { try { return (JSON.parse(localStorage.getItem(LKEY) || '[]') || []).map((x) => AC.normalize(x)); } catch (e) { return []; } }
+function writeLocal() { try { localStorage.setItem(LKEY, JSON.stringify(A.exps)); return true; } catch (e) { return false; } }
+function useLocal(why) {
+  A.store = 'local'; A.exps = readLocal(); sortExps();
+  storeNote(why || 'Saved in this browser only.');
+  renderList(); if (location.hash === '#analysis') renderEditor();
+}
+function sortExps() { A.exps.sort((p, q) => q.createdAt - p.createdAt); }
+async function initStore() {
+  const use = window.claude && window.claude.use;
+  if (!use) return useLocal('Saved in this browser only.');
+  let db = null, user = null, id = null;
+  try { [db, user] = await Promise.all([use('db'), use('user')]); if (db && user) id = await user.id(); } catch (e) {}
+  if (!db || !id) return useLocal('Saved in this browser only — your account storage isn’t available in this view.');
+  A.store = 'db';
+  A.coll = db.doc('data/users/' + id + '/analysis').collection('experiments');
+  const timer = setTimeout(() => storeNote('Your saved experiments can’t be reached yet — check your connection.'), 10000);
+  A.coll.onSnapshot((snap) => {
+    if (!snap.metadata.fromCache) { clearTimeout(timer); storeNote('Saved to your account. Only you can see these.'); }
+    applySnapshot(snap);
+  }, (err) => { clearTimeout(timer); useLocal('Your account storage stopped answering, so changes now save in this browser only.'); });
+}
+function applySnapshot(snap) {
+  const before = JSON.stringify(curExp());
+  const seen = new Set();
+  for (const d of snap.docs) {
+    seen.add(d.id);
+    if (A.dirty.has(d.id)) continue; // local edits not yet saved win
+    const e = AC.normalize(JSON.parse(JSON.stringify(d.data() || {})), d.id), i = A.exps.findIndex((x) => x.id === d.id);
+    if (i < 0) A.exps.push(e); else A.exps[i] = e;
+  }
+  if (!snap.metadata.fromCache) A.exps = A.exps.filter((x) => seen.has(x.id) || A.dirty.has(x.id));
+  sortExps(); renderList();
+  if (location.hash === '#analysis' && JSON.stringify(curExp()) !== before) {
+    if ($('anMain').contains(document.activeElement)) A.pendingRender = true; else renderEditor();
+  }
+}
+function save(e) {
+  e.updatedAt = Date.now(); A.dirty.add(e.id); A.ver.set(e.id, (A.ver.get(e.id) || 0) + 1);
+  clearTimeout(A.timers.get(e.id));
+  A.timers.set(e.id, setTimeout(() => flush(e.id), 600));
+  if (A.store === 'db') storeNote('Saving…');
+}
+async function flush(id) {
+  A.timers.delete(id);
+  const e = A.exps.find((x) => x.id === id);
+  if (A.store !== 'db') { const ok = writeLocal(); A.dirty.delete(id); storeNote(ok ? 'Saved in this browser only.' : 'Couldn’t save in this browser — its storage is full or switched off.'); return; }
+  if (!e) return;
+  if (A.busy.has(id)) { A.again.add(id); return; } // one write at a time per experiment
+  A.busy.add(id); const v = A.ver.get(id);
+  try { await A.coll.doc(id).set(JSON.parse(JSON.stringify(e))); storeNote('Saved to your account. Only you can see these.'); }
+  catch (err) {
+    const c = err && err.code;
+    storeNote(c === 'quota_exceeded' ? 'Storage is full — delete an experiment you no longer need, then edit again to save.' : c === 'invalid_argument' ? 'This experiment couldn’t be saved (it may be too large, or you have view-only access).' : 'Couldn’t save just now — your next edit will try again.');
+  }
+  A.busy.delete(id);
+  if (A.again.delete(id)) return flush(id);
+  if (A.ver.get(id) === v && !A.timers.has(id)) A.dirty.delete(id);
+}
+async function removeExp(id) {
+  clearTimeout(A.timers.get(id)); A.timers.delete(id);
+  A.exps = A.exps.filter((x) => x.id !== id); A.dirty.delete(id);
+  if (A.sel === id) A.sel = A.exps[0] ? A.exps[0].id : null;
+  if (A.store === 'db') { try { await A.coll.doc(id).delete(); } catch (e) { storeNote('Couldn’t delete it just now — try again.'); } }
+  else writeLocal();
+  renderList(); renderEditor();
+}
+
+// ---------- list ----------
+function select(id) { A.sel = id; try { localStorage.setItem(SKEY, id || ''); } catch (e) {} renderList(); renderEditor(); }
+function renderList() {
+  const ul = $('anList'); ul.textContent = '';
+  if (!A.exps.length && A.store !== 'loading') { ul.append(el('li', { className: 'u', textContent: 'No experiments yet.' })); return; }
+  if (!curExp() && A.exps.length) A.sel = A.exps[0].id;
+  for (const e of A.exps) {
+    const vals = e.rows.reduce((n, r) => n + Object.keys(r.v).length, 0);
+    const b = el('button', { type: 'button', className: e.id === A.sel ? 'on' : '' }, el('span', { className: 'nm', textContent: e.name || 'Untitled' }),
+      el('span', { className: 'mt', textContent: `${e.measure || 'Value'} · ${e.groups.length} group${e.groups.length === 1 ? '' : 's'} · ${e.rows.length} recording${e.rows.length === 1 ? '' : 's'}${vals ? '' : ' · empty'}` }));
+    b.onclick = () => select(e.id);
+    ul.append(el('li', {}, b));
+  }
+}
+function newExperiment() {
+  const e = AC.normalize(AC.newExperiment('New experiment', '% modulation', '%'));
+  e.rows = [{ id: AC.rid(), label: '', v: {} }];
+  A.exps.unshift(e); save(e); select(e.id);
+  const n = $('anMain').querySelector('input[data-f=name]'); if (n) { n.focus(); n.select(); }
+}
+$('anNew').onclick = newExperiment;
+
+// ---------- editor ----------
+function arm(btn, label, act) {
+  if (btn.dataset.armed) { act(); return; }
+  btn.dataset.armed = '1'; const old = btn.textContent; btn.textContent = label; btn.classList.add('armed');
+  setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = old; btn.classList.remove('armed'); } }, 4000);
+}
+function renderEditor(focus) {
+  const host = $('anMain'); host.textContent = ''; A.pendingRender = false;
+  const e = curExp();
+  if (!e) {
+    const nb = el('button', { className: 'pri', type: 'button', textContent: '+ New experiment' }); nb.onclick = newExperiment;
+    host.append(el('section', { className: 'card anempty' }, el('h2', { textContent: A.store === 'loading' ? 'Loading your experiments…' : 'Group your measurements and graph them' }),
+      el('p', { textContent: 'An experiment is a table: one column per group (Baseline, a drug, a genotype…), one row per recording. Type or paste values from Excel or Prism, or send them from the Traces page with “Add to Analysis page”. The graph saves as an SVG for Affinity Designer.' }), nb));
+    return;
+  }
+  // name, measure, unit, delete
+  const inp = (f, v, cls, ph) => { const i = el('input', { type: 'text', value: v, className: cls || '', placeholder: ph || '' }); i.dataset.f = f; return i; };
+  const del = el('button', { type: 'button', className: 'danger', textContent: 'Delete experiment' });
+  del.onclick = () => arm(del, 'Delete for good?', () => removeExp(e.id));
+  host.append(el('section', { className: 'card exphead' },
+    el('label', {}, 'Experiment', inp('name', e.name, 'big', 'e.g. Fluoxetine on AMPA EPSCs')),
+    el('label', {}, 'Measure (y-axis)', inp('measure', e.measure, '', 'e.g. % modulation')),
+    el('label', {}, 'Unit', inp('unit', e.unit, 'num', 'e.g. %')), del));
+  // values table
+  const tbl = el('table', { className: 'dg' }), hr = el('tr', {}, el('th', { textContent: 'Recording' }));
+  e.groups.forEach((g, k) => {
+    const gn = el('input', { type: 'text', value: g.name }); gn.dataset.gname = g.id; gn.setAttribute('aria-label', 'Group name');
+    const gc = el('input', { type: 'color', value: g.color }); gc.dataset.gcolor = g.id; gc.setAttribute('aria-label', g.name + ' colour');
+    const gx = el('button', { type: 'button', className: 'x3', textContent: '×' }); gx.dataset.delg = g.id; gx.setAttribute('aria-label', 'Remove group ' + g.name);
+    hr.append(el('th', {}, el('div', { className: 'gh' }, gc, gn, gx)));
+  });
+  hr.append(el('th'));
+  const body = el('tbody');
+  e.rows.forEach((r) => {
+    const lab = el('input', { type: 'text', value: r.label, placeholder: 'e.g. 20261204_1' }); lab.dataset.row = r.id; lab.dataset.col = 'label'; lab.setAttribute('aria-label', 'Recording name');
+    const tr = el('tr', {}, el('td', {}, lab));
+    e.groups.forEach((g) => {
+      const v = r.v[g.id], c = el('input', { type: 'text', value: AC.fin(v) ? String(+v.toPrecision(6)) : '', inputMode: 'decimal', autocomplete: 'off' }); // shown to 6 figures, kept in full
+      c.dataset.row = r.id; c.dataset.col = g.id; c.setAttribute('aria-label', `${g.name}, ${r.label || 'row'}`);
+      tr.append(el('td', { className: 'v' }, c));
+    });
+    const rx = el('button', { type: 'button', className: 'x3', textContent: '×' }); rx.dataset.delr = r.id; rx.setAttribute('aria-label', 'Remove recording ' + (r.label || ''));
+    tr.append(el('td', {}, rx)); body.append(tr);
+  });
+  tbl.append(el('thead', {}, hr), body);
+  const addR = el('button', { type: 'button', textContent: '+ Add recording' }); addR.dataset.act = 'addRow';
+  const addG = el('button', { type: 'button', textContent: '+ Add group' }); addG.dataset.act = 'addGroup';
+  const copy = el('button', { type: 'button', textContent: 'Copy table' }); copy.dataset.act = 'copy';
+  const dataCard = el('section', { className: 'card' }, el('h2', { textContent: 'Values' }), el('div', { className: 'scroll' }, tbl),
+    el('div', { className: 'anbtns' }, addR, addG, copy, el('span', { className: 'u', id: 'anMsg', role: 'status' })),
+    el('p', { className: 'u', textContent: 'Paste a block copied from Excel or Prism into any box to fill many at once. Enter moves down a column.' }));
+  // graph
+  const P = e.plot, sel = (k, opts) => { const s = el('select', {}); opts.forEach(([v, t]) => s.append(el('option', { value: v, textContent: t }))); s.value = P[k]; s.dataset.p = k; return s; };
+  const nIn = (k, min, max, st) => { const i = el('input', { type: 'number', value: P[k], min, max, step: st, className: 'num' }); i.dataset.p = k; return i; };
+  const ck = el('input', { type: 'checkbox', checked: !!P.showN }); ck.dataset.p = 'showN';
+  const svgB = el('button', { type: 'button', className: 'pri', textContent: 'Save SVG' }); svgB.dataset.act = 'svg';
+  const csvB = el('button', { type: 'button', textContent: 'Save CSV' }); csvB.dataset.act = 'csv';
+  if (!A.dl) svgB.disabled = csvB.disabled = true;
+  const graphCard = el('section', { className: 'card' }, el('h2', { textContent: 'Graph' }),
+    el('div', { className: 'gopts' },
+      el('label', {}, 'Type', sel('type', [['bars', 'Bars with points'], ['dots', 'Points with mean'], ['paired', 'Paired lines']])),
+      el('label', {}, 'Error bars', sel('err', [['sem', 'Mean ± SEM'], ['sd', 'Mean ± SD']])),
+      el('label', {}, 'Width (mm)', nIn('wMM', 20, 400, 1)), el('label', {}, 'Height (mm)', nIn('hMM', 20, 400, 1)),
+      el('label', {}, 'Text (pt)', nIn('fontPt', 4, 24, 0.5)), el('label', { className: 'ck' }, ck, 'Show n')),
+    el('div', { className: 'gprev', id: 'anGraph' }),
+    el('div', { className: 'anbtns' }, svgB, csvB),
+    el('div', { className: 'scroll' }, el('table', { className: 'rt', id: 'anSum' })));
+  host.append(el('div', { className: 'anbody' }, dataCard, graphCard));
+  refreshDerived();
+  if (focus) { const f = host.querySelector(focus); if (f) { f.focus(); if (f.select) f.select(); } }
+}
+function refreshDerived() {
+  const e = curExp(); if (!e) return;
+  const g = $('anGraph'); if (g) g.innerHTML = AC.graphSVG(e); // every label in it is escaped by graphSVG
+  const t = $('anSum'); if (!t) return;
+  t.textContent = '';
+  const u = e.unit ? ` (${e.unit})` : '';
+  t.append(el('thead', {}, el('tr', {}, ...['Group', 'n', 'Mean' + u, 'SEM', 'SD', 'Median'].map((h) => el('th', { textContent: h })))));
+  const b = el('tbody');
+  for (const gr of e.groups) {
+    const s = AC.stats(e.rows.map((r) => r.v[gr.id])), sw = el('span', { className: 'sw' }); sw.style.background = gr.color;
+    b.append(el('tr', {}, el('td', {}, sw, gr.name), el('td', { textContent: String(s.n) }), el('td', { className: 'k', textContent: fmt(s.mean, 5) }), el('td', { textContent: fmt(s.sem) }), el('td', { textContent: fmt(s.sd) }), el('td', { textContent: fmt(s.median, 5) })));
+  }
+  t.append(b);
+}
+function msg(t, bad) { const m = $('anMsg'); if (m) { m.textContent = t; m.style.color = bad ? 'var(--red)' : ''; } }
+const main = $('anMain');
+main.addEventListener('input', (ev) => {
+  const t = ev.target, e = curExp(); if (!e) return;
+  if (t.dataset.f) { e[t.dataset.f] = t.value; save(e); renderList(); refreshDerived(); return; }
+  if (t.dataset.gname) { const g = e.groups.find((x) => x.id === t.dataset.gname); if (g) g.name = t.value; save(e); refreshDerived(); return; }
+  if (t.dataset.gcolor) { const g = e.groups.find((x) => x.id === t.dataset.gcolor); if (g) g.color = t.value; save(e); refreshDerived(); return; }
+  if (t.dataset.row) {
+    const r = e.rows.find((x) => x.id === t.dataset.row); if (!r) return;
+    if (t.dataset.col === 'label') r.label = t.value;
+    else { const v = num(t.value); t.classList.toggle('bad', t.value.trim() !== '' && v == null); if (v == null) delete r.v[t.dataset.col]; else r.v[t.dataset.col] = v; } // a box that isn't a number counts as empty
+    save(e); renderList(); refreshDerived(); return;
+  }
+  if (t.dataset.p) {
+    const k = t.dataset.p;
+    if (t.type === 'checkbox') e.plot[k] = t.checked;
+    else if (t.type === 'number') { const v = parseFloat(t.value); if (!(v > 0)) return; e.plot[k] = v; }
+    else e.plot[k] = t.value;
+    save(e); refreshDerived();
+  }
+});
+main.addEventListener('change', (ev) => { if (ev.target.dataset.p) ev.target.dispatchEvent(new Event('input', { bubbles: true })); });
+main.addEventListener('focusout', () => setTimeout(() => { if (A.pendingRender && !main.contains(document.activeElement)) renderEditor(); }, 0));
+main.addEventListener('keydown', (ev) => {
+  const t = ev.target; if (ev.key !== 'Enter' || !t.dataset.row) return;
+  ev.preventDefault();
+  const e = curExp(), i = e.rows.findIndex((r) => r.id === t.dataset.row), col = t.dataset.col;
+  if (i < e.rows.length - 1) { const n = main.querySelector(`input[data-row="${e.rows[i + 1].id}"][data-col="${col}"]`); if (n) { n.focus(); n.select(); } }
+  else { const r = { id: AC.rid(), label: '', v: {} }; e.rows.push(r); save(e); renderList(); renderEditor(`input[data-row="${r.id}"][data-col="${col}"]`); }
+});
+main.addEventListener('paste', (ev) => {
+  const t = ev.target, e = curExp(); if (!e || !t.dataset.row) return;
+  const txt = ev.clipboardData && ev.clipboardData.getData('text/plain');
+  if (!txt || !/[\t\n]/.test(txt.replace(/\s+$/, ''))) return; // one value: an ordinary paste
+  ev.preventDefault();
+  const lines = txt.replace(/\r/g, '').replace(/\n+$/, '').split('\n').map((l) => l.split('\t'));
+  const r0 = e.rows.findIndex((r) => r.id === t.dataset.row), c0 = t.dataset.col === 'label' ? 0 : 1 + e.groups.findIndex((g) => g.id === t.dataset.col);
+  let skipped = 0;
+  lines.forEach((cols, i) => {
+    let row = e.rows[r0 + i]; if (!row) { row = { id: AC.rid(), label: '', v: {} }; e.rows.push(row); }
+    cols.forEach((val, j) => {
+      const c = c0 + j;
+      if (c === 0) { row.label = val.trim(); return; }
+      while (e.groups.length < c) e.groups.push({ id: AC.rid(), name: 'Group ' + (e.groups.length + 1), color: AC.groupColor(e.groups.length) });
+      const g = e.groups[c - 1], v = num(val);
+      if (val.trim() === '') delete row.v[g.id]; else if (v != null) row.v[g.id] = v; else skipped++;
+    });
+  });
+  save(e); renderList(); renderEditor();
+  msg(`Pasted ${lines.length} row${lines.length > 1 ? 's' : ''}` + (skipped ? ` — ${skipped} box${skipped > 1 ? 'es weren’t numbers and were' : ' wasn’t a number and was'} left out.` : '.'), !!skipped);
+});
+main.addEventListener('click', async (ev) => {
+  const t = ev.target.closest('button'), e = curExp(); if (!t || !e) return;
+  if (t.dataset.delr) return arm(t, 'Remove?', () => { e.rows = e.rows.filter((r) => r.id !== t.dataset.delr); save(e); renderList(); renderEditor(); });
+  if (t.dataset.delg) return arm(t, 'Remove?', () => { const id = t.dataset.delg; e.groups = e.groups.filter((g) => g.id !== id); e.rows.forEach((r) => delete r.v[id]); save(e); renderList(); renderEditor(); });
+  const act = t.dataset.act;
+  if (act === 'addRow') { const r = { id: AC.rid(), label: '', v: {} }; e.rows.push(r); save(e); renderList(); renderEditor(`input[data-row="${r.id}"][data-col="label"]`); }
+  else if (act === 'addGroup') { const g = { id: AC.rid(), name: 'Group ' + (e.groups.length + 1), color: AC.groupColor(e.groups.length) }; e.groups.push(g); save(e); renderList(); renderEditor(`input[data-gname="${g.id}"]`); }
+  else if (act === 'copy') { try { await navigator.clipboard.writeText(AC.table(e).map((r) => r.join('\t')).join('\n')); msg('Copied — paste into Excel, Prism or Sheets.'); } catch (err) { msg('Copy was blocked here — use Save CSV.', true); } }
+  else if (act === 'svg' || act === 'csv') {
+    if (!A.dl) return msg('Saving isn’t available in this view — use Copy table.', true);
+    const base = (e.name || 'experiment').replace(/%/g, 'pct').replace(/[^\p{L}\p{N} ._-]+/gu, ' ').replace(/\s+/g, ' ').trim() || 'experiment';
+    const q = (s) => (/[",\n]/.test(String(s)) ? '"' + String(s).replace(/"/g, '""') + '"' : String(s));
+    const [name, data] = act === 'svg' ? [base + '.svg', new Blob([AC.graphSVG(e, { forExport: true })], { type: 'image/svg+xml' })]
+      : [base + '.csv', new Blob([AC.table(e).map((r) => r.map(q).join(',')).join('\n') + '\n'], { type: 'text/csv' })];
+    try { await A.dl.save({ filename: name, data }); msg('Saved ' + name + '.'); }
+    catch (err) { msg(err && err.code === 'declined' ? 'Save cancelled.' : 'Couldn’t save that file.', !(err && err.code === 'declined')); }
+  }
+});
+
+// ---------- the Traces page sends values here ----------
+window.__eteAn = {
+  list: () => A.exps.map((e) => ({ id: e.id, name: e.name, measure: e.measure, unit: e.unit })),
+  add({ expId, newName, measure, unit, label, items }) {
+    let e = expId ? A.exps.find((x) => x.id === expId) : null;
+    if (!e) { e = AC.normalize(AC.newExperiment(newName || measure, measure, unit)); A.exps.unshift(e); }
+    const r = AC.addValues(e, label, items);
+    save(e); A.sel = e.id; try { localStorage.setItem(SKEY, e.id); } catch (er) {}
+    renderList();
+    return { id: e.id, name: e.name, row: r.row, updated: r.updated };
+  },
+};
+
+// ---------- pages: Traces (#) and Analysis (#analysis) ----------
+function route() {
+  const an = location.hash === '#analysis';
+  document.querySelector('main.app').hidden = an; $('anView').hidden = !an;
+  $('navTr').toggleAttribute('aria-current', !an); $('navAn').toggleAttribute('aria-current', an);
+  if (an) { $('navAn').setAttribute('aria-current', 'page'); renderList(); renderEditor(); } else $('navTr').setAttribute('aria-current', 'page');
+}
+addEventListener('hashchange', route);
+route();
+initStore();
+if (window.claude && window.claude.use) window.claude.use('downloads').then((d) => { A.dl = d; if (location.hash === '#analysis') renderEditor(); }).catch(() => {});
+}
+
+</script>
+</body>
+</html>
